@@ -533,9 +533,9 @@ input, never as arguments, so the token does not show up in the process list.
 | Command | What it does | Calls |
 | --- | --- | --- |
 | `taxis issue list [--project ID] [--parent ID] [--status S] [--state S] [--label L]… [--assignee WHO] [-q TEXT] [--target-repo O/N] [--in-review] [--limit N]` | List issues. `--project` walks the parent tree; `--project P --status open` is the open, unclaimed work; `--in-review` is open, unclaimed issues with an attached PR | `GET /api/labels`, `GET /api/issues`, (`GET /api/actors`, `GET /api/issues/:id`) |
-| `taxis issue show ID` | Status, claim, target, labels, assignees, PRs, children, context-note titles, description, comments | `GET /api/issues/:id`, `GET /api/labels`, `GET /api/issues?parent=:id` |
-| `taxis issue create --title T [-d TEXT \| --description-file F] [--project ID \| --parent ID] [--target-repo O/N --target-branch B] [--depends-on ID]… [--label L]… [--assignee WHO]… [--goal G]` | Create an issue or sub-issue | `POST /api/issues` |
-| `taxis issue edit ID [--title] [-d \| --description-file] [--goal] [--status S \| --state S] [--target-repo --target-branch \| --clear-target] [--depends-on ID… \| --no-dependencies] [--parent ID\|none] [--add-label L] [--remove-label L] [--add-assignee W] [--remove-assignee W]` | Change only the named fields; labels and assignees are added/removed individually | `GET /api/issues/:id`, `GET /api/labels`, `PATCH /api/issues/:id` |
+| `taxis issue show ID` | Status, claim, target, labels, assignees, visibility groups (by name), PRs, children, context-note titles, description, comments | `GET /api/issues/:id`, `GET /api/labels`, `GET /api/issues?parent=:id` |
+| `taxis issue create --title T [-d TEXT \| --description-file F] [--project ID \| --parent ID] [--target-repo O/N --target-branch B] [--depends-on ID]… [--label L]… [--assignee WHO]… [--visibility GROUP]… [--goal G]` | Create an issue or sub-issue; `--visibility` limits it to members of those groups | `POST /api/issues`, (`GET /api/groups`) |
+| `taxis issue edit ID [--title] [-d \| --description-file] [--goal] [--status S \| --state S] [--target-repo --target-branch \| --clear-target] [--depends-on ID… \| --no-dependencies] [--parent ID\|none] [--add-label L] [--remove-label L] [--add-assignee W] [--remove-assignee W] [--add-visibility GROUP] [--remove-visibility GROUP]` | Change only the named fields; labels, assignees and visibility groups are added/removed individually (no groups left = public) | `GET /api/issues/:id`, `GET /api/labels`, (`GET /api/groups`), `PATCH /api/issues/:id` |
 | `taxis issue comment ID [TEXT] [-b TEXT \| --body-file F] [--approve \| --request-changes]` | Comment, optionally as a review | `POST /api/issues/:id/comments` |
 | `taxis issue comments ID` | The comment thread | `GET /api/issues/:id/comments` |
 | `taxis issue claim ID [--task ID] [--agent NAME] [--series S]` | Claim an open issue (fails with `already_claimed` if held) | `GET /api/issues/:id`, `POST /api/issues/:id/artifacts`, `PATCH /api/issues/:id` |
@@ -549,16 +549,17 @@ input, never as arguments, so the token does not show up in the process list.
 | `taxis label list` | Labels | `GET /api/labels` |
 | `taxis project list` / `taxis project show ID` / `taxis project create --title T [--target-repo --target-branch]` | Projects | `GET /api/issues?label=…`, `GET /api/issues/:id`, `POST /api/issues` |
 | `taxis actor list` | Actors, by email | `GET /api/actors` |
+| `taxis group list` | Groups (id and name), for `--visibility` | `GET /api/groups` |
 | `taxis whoami` | The actor the token authenticates as | `GET /api/me` |
 | `taxis config` | The resolved URL and where the token came from | — |
 
 Every command takes `--json` (print the server's JSON instead of text) and the configuration
 options. Text options ending in `-file` read standard input when given `-`. Ids may be written
-`12` or `#12`.
+`12` or `#12`. A `GROUP` is a group's name (case-insensitive) or its id.
 
 Exit status: `0` on success; `1` when a request fails — the message is the HTTP status and the
 server's own error, e.g. `taxis: HTTP 404: issue 999 not found` — or a claim is refused; `2` for
-a usage mistake (unknown option, missing argument, unknown label or actor name).
+a usage mistake (unknown option, missing argument, unknown label, actor or group).
 
 ### Work conventions
 

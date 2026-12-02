@@ -100,6 +100,7 @@ def indent (s : String) (by_ : String := "    ") : String :=
 
 def fetchLabels (ctx : Ctx) : CliM (Array Label) := call (Client.listLabels ctx.cfg)
 def fetchActors (ctx : Ctx) : CliM (Array Actor) := call (Client.listActors ctx.cfg)
+def fetchGroups (ctx : Ctx) : CliM (Array Group) := call (Client.listGroups ctx.cfg)
 def fetchDetail (ctx : Ctx) (id : IssueId) : CliM IssueDetail := call (Client.getIssueDetail ctx.cfg id)
 
 def labelIdNamed (labels : Array Label) (name : String) : Option LabelId :=
@@ -237,6 +238,7 @@ def issueList (ctx : Ctx) (p : Parsed) : CliM Unit := do
 
 def renderDetail (ctx : Ctx) (labels : Array Label) (d : IssueDetail) : CliM String := do
   let i := d.issue
+  let groups ← if i.visibility.isEmpty then pure #[] else fetchGroups ctx
   let project ← projectOf ctx labels d
   let children ← call (Client.listIssues ctx.cfg (parent := some i.id))
   let claims := claimsOf d.attachedArtifacts
@@ -255,6 +257,7 @@ def renderDetail (ctx : Ctx) (labels : Array Label) (d : IssueDetail) : CliM Str
     s!"labels:       {orDash (d.issueLabels.map (·.name))}",
     s!"assignees:    {orDash (d.assignedActors.map fun a => s!"{a.displayName} <{a.email}>")}",
     s!"dependencies: {orDash (i.dependencies.map (s!"#{·}"))}",
+    s!"visibility:   {if i.visibility.isEmpty then "everyone" else orDash (groupNames groups i.visibility)}",
     s!"created:      {fmtTime i.createdAt}{(i.creatorName.map (s!" by {·}")).getD ""}",
     s!"updated:      {fmtTime i.updatedAt}"]
   if i.locked then lines := lines.push "locked:       yes"
@@ -326,7 +329,8 @@ def issueCreateOpts : Array Opt := #[
   { name := "parent", metavar := some "ID", help := "create it as a sub-issue of this issue (overrides --project)" },
   { name := "depends-on", metavar := some "ID", help := "an issue that must be completed first", repeatable := true },
   { name := "label", metavar := some "NAME", help := "label to put on it", repeatable := true },
-  { name := "assignee", metavar := some "WHO", help := "actor to assign (email or display name)", repeatable := true }]
+  { name := "assignee", metavar := some "WHO", help := "actor to assign (email or display name)", repeatable := true },
+  { name := "visibility", metavar := some "GROUP", help := "limit the issue to this group (name or id)", repeatable := true }]
   ++ targetOpts
 
 def issueCreate (ctx : Ctx) (p : Parsed) : CliM Unit := do
@@ -339,10 +343,12 @@ def issueCreate (ctx : Ctx) (p : Parsed) : CliM Unit := do
   let req : CreateRequest := {
     title, description := (← textOption p "description").getD "", goal := (p.get? "goal").getD ""
     parent, target := ← targetOption p, dependencies := ← idsOption p "depends-on"
-    labels := (p.getAll "label").toList, assignees := (p.getAll "assignee").toList }
+    labels := (p.getAll "label").toList, assignees := (p.getAll "assignee").toList
+    visibility := (p.getAll "visibility").toList }
   let labels ← if req.labels.isEmpty then pure #[] else fetchLabels ctx
   let actors ← if req.assignees.isEmpty then pure #[] else fetchActors ctx
-  let input ← match planCreate labels actors req with
+  let groups ← if req.visibility.isEmpty then pure #[] else fetchGroups ctx
+  let input ← match planCreate labels actors req groups with
     | .ok i => pure i
     | .error e => usageError e
   let issue ← call (Client.createIssue ctx.cfg input)
@@ -363,7 +369,9 @@ def issueEditOpts : Array Opt := #[
   { name := "add-label", metavar := some "NAME", help := "label to add", repeatable := true },
   { name := "remove-label", metavar := some "NAME", help := "label to remove", repeatable := true },
   { name := "add-assignee", metavar := some "WHO", help := "actor to assign (email or display name)", repeatable := true },
-  { name := "remove-assignee", metavar := some "WHO", help := "actor to unassign", repeatable := true }]
+  { name := "remove-assignee", metavar := some "WHO", help := "actor to unassign", repeatable := true },
+  { name := "add-visibility", metavar := some "GROUP", help := "visibility group to add (name or id)", repeatable := true },
+  { name := "remove-visibility", metavar := some "GROUP", help := "visibility group to remove; with none left the issue is public", repeatable := true }]
   ++ targetOpts
 
 def issueEdit (ctx : Ctx) (p : Parsed) : CliM Unit := do
@@ -393,12 +401,16 @@ def issueEdit (ctx : Ctx) (p : Parsed) : CliM Unit := do
     status, state, target, dependencies := deps, parent
     addLabels := (p.getAll "add-label").toList, removeLabels := (p.getAll "remove-label").toList
     addAssignees := (p.getAll "add-assignee").toList
-    removeAssignees := (p.getAll "remove-assignee").toList }
+    removeAssignees := (p.getAll "remove-assignee").toList
+    addVisibility := (p.getAll "add-visibility").toList
+    removeVisibility := (p.getAll "remove-visibility").toList }
   let current ← call (Client.getIssue ctx.cfg id)
   let labels ← fetchLabels ctx
   let actors ← if req.addAssignees.isEmpty && req.removeAssignees.isEmpty then pure #[]
     else fetchActors ctx
-  let upd ← match planEdit current labels actors req with
+  let groups ← if req.addVisibility.isEmpty && req.removeVisibility.isEmpty then pure #[]
+    else fetchGroups ctx
+  let upd ← match planEdit current labels actors req groups with
     | .ok u => pure u
     | .error e => usageError e
   if upd.isEmpty then usageError "nothing to change: name at least one field to edit"
@@ -669,7 +681,7 @@ def contextUpdate (ctx : Ctx) (p : Parsed) : CliM Unit := do
   if ctx.json then outJson (toJson art)
   else out s!"context note {noteId} on #{id} rewritten"
 
-/-! ### labels, actors, projects, me -/
+/-! ### labels, actors, groups, projects, me -/
 
 def labelList (ctx : Ctx) (p : Parsed) : CliM Unit := do
   unless p.positional.isEmpty do usageError "label list takes no arguments"
@@ -685,6 +697,13 @@ def actorList (ctx : Ctx) (p : Parsed) : CliM Unit := do
   else if as.isEmpty then out "The tracker knows no actors."
   else for a in as do
     out s!"{a.email}  ({a.displayName}){if a.bot then "  [bot]" else ""}{if a.admin then "  [admin]" else ""}"
+
+def groupList (ctx : Ctx) (p : Parsed) : CliM Unit := do
+  unless p.positional.isEmpty do usageError "group list takes no arguments"
+  let gs ← fetchGroups ctx
+  if ctx.json then outJson (toJson gs)
+  else if gs.isEmpty then out "The tracker defines no groups."
+  else for g in gs do out s!"{g.id}  {g.name}{(g.description.map (s!"  — {·}")).getD ""}"
 
 def whoami (ctx : Ctx) (p : Parsed) : CliM Unit := do
   unless p.positional.isEmpty do usageError "whoami takes no arguments"
@@ -769,15 +788,16 @@ def commands : List Command := [
     details := "Without filters lists every issue the token can see. --project walks the parent tree; --status reads the claim label (open = open and unclaimed). Combine --project, --status open and --target-repo to find work to pick up; --in-review lists open issues with an attached pull request."
     opts := issueListOpts, run := issueList
     endpoints := ["GET /api/labels", "GET /api/issues?state=&label=&q=&parent=&assignee=", "GET /api/actors (--assignee)", "GET /api/issues/:id (--target-repo, --in-review)"] },
-  { path := ["issue", "show"], args := "ID", summary := "Show an issue: status, claim, target, PRs, children, notes, comments"
-    run := issueShow, endpoints := ["GET /api/issues/:id", "GET /api/labels", "GET /api/issues?parent=:id", "GET /api/issues/:ancestor (project lookup)"] },
+  { path := ["issue", "show"], args := "ID", summary := "Show an issue: status, claim, target, visibility, PRs, children, notes, comments"
+    run := issueShow, endpoints := ["GET /api/issues/:id", "GET /api/labels", "GET /api/issues?parent=:id", "GET /api/issues/:ancestor (project lookup)", "GET /api/groups (restricted issues)"] },
   { path := ["issue", "create"], summary := "Create an issue (a sub-issue with --parent)"
+    details := "--visibility limits the issue to members of the named groups; without it the issue is public."
     opts := issueCreateOpts, run := issueCreate
-    endpoints := ["POST /api/issues", "GET /api/labels (--label)", "GET /api/actors (--assignee)"] },
-  { path := ["issue", "edit"], args := "ID", summary := "Change an issue's fields, status, target, dependencies, labels or assignees"
-    details := "Only the fields named change. Labels and assignees are added/removed one by one; the rest of the set is kept. o-claimed and t-project cannot be set by hand — use claim/release."
+    endpoints := ["POST /api/issues", "GET /api/labels (--label)", "GET /api/actors (--assignee)", "GET /api/groups (--visibility)"] },
+  { path := ["issue", "edit"], args := "ID", summary := "Change an issue's fields, status, target, dependencies, labels, assignees or visibility"
+    details := "Only the fields named change. Labels, assignees and visibility groups are added/removed one by one; the rest of the set is kept. Removing the last visibility group makes the issue public. o-claimed and t-project cannot be set by hand — use claim/release."
     opts := issueEditOpts, run := issueEdit
-    endpoints := ["GET /api/issues/:id", "GET /api/labels", "GET /api/actors (assignees)", "PATCH /api/issues/:id"] },
+    endpoints := ["GET /api/issues/:id", "GET /api/labels", "GET /api/actors (assignees)", "GET /api/groups (visibility)", "PATCH /api/issues/:id"] },
   { path := ["issue", "comment"], args := "ID [TEXT]", summary := "Comment on an issue (optionally as a review)"
     opts := issueCommentOpts, run := issueComment, endpoints := ["POST /api/issues/:id/comments"] },
   { path := ["issue", "comments"], args := "ID", summary := "Read an issue's comment thread"
@@ -819,6 +839,8 @@ def commands : List Command := [
     run := projectShow, endpoints := ["GET /api/labels", "GET /api/issues/:id", "GET /api/issues"] },
   { path := ["actor", "list"], summary := "List actors (people and bots) by email"
     run := actorList, endpoints := ["GET /api/actors"] },
+  { path := ["group", "list"], summary := "List the groups an issue's visibility can be limited to"
+    run := groupList, endpoints := ["GET /api/groups"] },
   { path := ["whoami"], summary := "Show the actor the configured token authenticates as"
     run := whoami, endpoints := ["GET /api/me"] },
   { path := ["config"], summary := "Show the resolved server URL and where the token comes from"

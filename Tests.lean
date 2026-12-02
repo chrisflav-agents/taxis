@@ -56,6 +56,14 @@ private def parseChecks : List (String × Bool) :=
         fun p => p.has "json" && p.get? "url" == some "http://x" && p.positional == #["5"]),
     ("two-word command", invokes ["issue", "attach-pr", "3", "--repo", "a/b"] ["issue", "attach-pr"]),
     ("one-word command", invokes ["whoami"] ["whoami"]),
+    ("group list", invokes ["group", "list", "--json"] ["group", "list"] fun p => p.has "json"),
+    ("create: --visibility is repeatable",
+      invokes ["issue", "create", "-t", "x", "--visibility", "staff", "--visibility=4"] ["issue", "create"]
+        fun p => p.getAll "visibility" == #["staff", "4"]),
+    ("edit: --add-visibility and --remove-visibility",
+      invokes ["issue", "edit", "3", "--add-visibility", "a", "--remove-visibility", "b", "--add-visibility", "c"]
+        ["issue", "edit"]
+        fun p => p.getAll "add-visibility" == #["a", "c"] && p.getAll "remove-visibility" == #["b"]),
     ("unknown verb is a usage error",
       match Cli.parseInvocation ["issue", "frobnicate"] with | .usage .. => true | _ => false),
     ("unknown option is a usage error",
@@ -132,6 +140,11 @@ private def workChecks : List (String × Bool) :=
     { id := ⟨i⟩, title := "", parent := p.map (⟨·⟩), createdAt := ⟨0⟩, updatedAt := ⟨0⟩ }
   let createReq : Cli.Work.CreateRequest :=
     { title := "New", parent := some ⟨1⟩, target := some tgt, labels := ["bug"], assignees := ["Alice"] }
+  let groups : Array Group := #[{ id := ⟨3⟩, name := "Staff" }, { id := ⟨4⟩, name := "agents" },
+    { id := ⟨5⟩, name := "4" }]
+  let restricted : Issue := { cur with visibility := #[⟨3⟩] }
+  let visBody (r : Cli.Work.EditRequest) : Option String :=
+    (Cli.Work.planEdit restricted known #[] r groups).toOption.map (Client.issueUpdateBody · |>.compress)
   [ ("target round-trips through the description", Cli.Work.targetOf withMeta == some tgt),
     ("human text strips the metadata", Cli.Work.humanText withMeta == "Do it."),
     ("replacing the text keeps the target",
@@ -168,6 +181,30 @@ private def workChecks : List (String × Bool) :=
       match Cli.Work.planCreate known #[alice] createReq with
       | .ok i => i.labels == #[⟨11⟩] && i.assignees == #[⟨1⟩] && i.parent == some ⟨1⟩ &&
                  Cli.Work.targetOf i.description == some tgt
+      | .error _ => false),
+    ("group by name, case-insensitively", okIs ((Cli.Work.findGroup groups "staff").map (·.id)) ⟨3⟩),
+    ("group by id, with or without #",
+      okIs ((Cli.Work.findGroup groups "3").map (·.id)) ⟨3⟩ && okIs ((Cli.Work.findGroup groups "#4").map (·.id)) ⟨4⟩),
+    ("a group name wins over an id", okIs ((Cli.Work.findGroup groups "4").map (·.id)) ⟨5⟩),
+    ("unknown group refused, naming the known ones",
+      match Cli.Work.findGroup groups "nope" with
+      | .error e => (e.splitOn "no such group: nope").length == 2 && (e.splitOn "Staff (3)").length == 2
+      | .ok _ => false),
+    ("unknown group id refused", (Cli.Work.findGroup groups "99").toOption.isNone),
+    ("group names for display", Cli.Work.groupNames groups #[⟨4⟩, ⟨9⟩] == #["agents", "#9"]),
+    ("visibility add keeps the rest",
+      okIs (Cli.Work.planVisibility groups #[⟨3⟩] ["agents", "3"] []) #[⟨3⟩, ⟨4⟩]),
+    ("edit: a visibility add writes only visibility",
+      visBody { addVisibility := ["agents"] } == some "{\"visibility\":[3,4]}"),
+    ("edit: removing the last group makes the issue public",
+      visBody { removeVisibility := ["Staff"] } == some "{\"visibility\":[]}"),
+    ("edit: an unknown visibility group is refused",
+      (Cli.Work.planEdit restricted known #[] { addVisibility := ["nope"] } groups).toOption.isNone),
+    ("edit: without visibility options no visibility is sent",
+      editBody { title := some "x" } == some "{\"title\":\"x\"}"),
+    ("create: visibility groups by name or id",
+      match Cli.Work.planCreate known #[] { title := "V", visibility := ["staff", "4"] } groups with
+      | .ok i => i.visibility == #[⟨3⟩, ⟨5⟩]
       | .error _ => false),
     ("split: children from options",
       okIs (Cli.Work.childrenFromOptions #[("child", "A"), ("child-description", "da"), ("task", "x"), ("child", "B")])

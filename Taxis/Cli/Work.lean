@@ -186,6 +186,32 @@ def findActor (known : Array Actor) (name : String) : Except String Actor :=
     .error s!"{name} names several actors ({", ".intercalate (several.map (·.email))}); \
       say which by email"
 
+/-- Resolve a group by name (case-insensitively) or numeric id (`#` allowed). A name wins over an
+    id, so a group named `12` is still reachable by name. Unknown and ambiguous groups are refused
+    with the vocabulary, as `findLabel` does. -/
+def findGroup (known : Array Group) (name : String) : Except String Group :=
+  let key := name.trimAscii.toString
+  let byName := known.filter (·.name.toLower == key.toLower)
+  let idKey := if key.startsWith "#" then (key.drop 1).toString else key
+  let found := if byName.isEmpty then
+      match idKey.toInt? with
+      | some n => known.filter (·.id.val == Int64.ofInt n)
+      | none => #[]
+    else byName
+  match found.toList with
+  | [g] => .ok g
+  | [] =>
+    let vocab := if known.isEmpty then "the tracker defines no groups"
+      else s!"known groups: {", ".intercalate (known.map fun g => s!"{g.name} ({g.id})").toList}"
+    .error s!"no such group: {name} ({vocab})"
+  | several =>
+    .error s!"{name} matches several groups differing only in case: \
+      {", ".intercalate (several.map fun g => s!"{g.name} ({g.id})")}; give the id"
+
+/-- Group names for display; an id the list does not know is shown as `#id`. -/
+def groupNames (known : Array Group) (ids : Array GroupId) : Array String :=
+  ids.map fun id => ((known.find? (·.id == id)).map (·.name)).getD s!"#{id}"
+
 private def pushNew [BEq α] (xs : Array α) (x : α) : Array α :=
   if xs.contains x then xs else xs.push x
 
@@ -214,6 +240,15 @@ def planAssignees (known : Array Actor) (current : Array ActorId) (add remove : 
   let kept := current.filter fun a => !toRemove.any (·.id == a)
   return toAdd.foldl (fun acc a => pushNew acc a.id) kept
 
+/-- The visibility group set to write for adding `add` and removing `remove` from `current`. An
+    empty result makes the issue visible to everyone. -/
+def planVisibility (known : Array Group) (current : Array GroupId) (add remove : List String) :
+    Except String (Array GroupId) := do
+  let toAdd ← add.mapM (findGroup known)
+  let toRemove ← remove.mapM (findGroup known)
+  let kept := current.filter fun g => !toRemove.any (·.id == g)
+  return toAdd.foldl (fun acc g => pushNew acc g.id) kept
+
 /-! ## Creating and editing issues -/
 
 /-- What `taxis issue create` was asked for. -/
@@ -227,17 +262,20 @@ structure CreateRequest where
   dependencies : Array IssueId := #[]
   labels : List String := []
   assignees : List String := []
+  /-- Visibility groups, by name or id. -/
+  visibility : List String := []
 deriving Inhabited
 
 /-- The `POST /issues` body for a create request. -/
-def planCreate (known : Array Label) (actors : Array Actor) (r : CreateRequest) :
-    Except String IssueInput := do
+def planCreate (known : Array Label) (actors : Array Actor) (r : CreateRequest)
+    (groups : Array Group := #[]) : Except String IssueInput := do
   if r.title.trimAscii.isEmpty then .error "an issue needs a title"
   let labels ← planLabels known #[] r.labels []
   let assignees ← planAssignees actors #[] r.assignees []
+  let visibility ← planVisibility groups #[] r.visibility []
   let description := replaceTarget r.description (r.target.map some)
   return { title := r.title, description, goal := r.goal, parent := r.parent,
-           dependencies := r.dependencies, labels, assignees }
+           dependencies := r.dependencies, labels, assignees, visibility }
 
 /-- What `taxis issue edit` was asked for. Every field is optional; absent means unchanged. -/
 structure EditRequest where
@@ -255,13 +293,15 @@ structure EditRequest where
   removeLabels : List String := []
   addAssignees : List String := []
   removeAssignees : List String := []
+  addVisibility : List String := []
+  removeVisibility : List String := []
 deriving Inhabited
 
 /-- The `PATCH /issues/:id` update for an edit request against the issue as it is now. Only the
-    fields the request names are set — the labels and assignees are computed from the current sets,
-    so adding one label leaves the others (the claim label included) alone. -/
-def planEdit (current : Issue) (known : Array Label) (actors : Array Actor) (r : EditRequest) :
-    Except String IssueUpdate := do
+    fields the request names are set — the labels, assignees and visibility groups are computed from
+    the current sets, so adding one label leaves the others (the claim label included) alone. -/
+def planEdit (current : Issue) (known : Array Label) (actors : Array Actor) (r : EditRequest)
+    (groups : Array Group := #[]) : Except String IssueUpdate := do
   if r.status.isSome && r.state.isSome then .error "give --status or --state, not both"
   let claimedId := (known.find? (·.name == claimedLabel)).map (·.id)
   -- Description and target share the one stored field, so either rewrites it.
@@ -288,6 +328,9 @@ def planEdit (current : Issue) (known : Array Label) (actors : Array Actor) (r :
   let assignees ←
     if r.addAssignees.isEmpty && r.removeAssignees.isEmpty then pure none
     else some <$> planAssignees actors current.assignees r.addAssignees r.removeAssignees
+  let visibility ←
+    if r.addVisibility.isEmpty && r.removeVisibility.isEmpty then pure none
+    else some <$> planVisibility groups current.visibility r.addVisibility r.removeVisibility
   return {
     title := r.title
     description
@@ -296,7 +339,8 @@ def planEdit (current : Issue) (known : Array Label) (actors : Array Actor) (r :
     labels := if labelDelta || statusTouchesLabels then some labels else none
     dependencies := r.dependencies
     parent := r.parent
-    assignees }
+    assignees
+    visibility }
 
 /-- Whether an update would change nothing at all. -/
 def _root_.Taxis.IssueUpdate.isEmpty (u : IssueUpdate) : Bool :=
