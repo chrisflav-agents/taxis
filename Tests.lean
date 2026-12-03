@@ -225,6 +225,157 @@ private def cliChecks : List (String × List (String × Bool)) :=
   [ ("CLI: argument parsing", parseChecks), ("CLI: configuration", configChecks),
     ("CLI: requests", requestChecks), ("CLI: work conventions", workChecks) ]
 
+/-! ### Inherited visibility (taxis #483)
+
+An issue is visible only if every ancestor is. Checked through `dispatch`, against a database of
+its own, so what is asserted is what an API client actually gets back. -/
+
+/-- The ids in a JSON array of objects carrying `id`. -/
+private def jsonIds (j : Json) : Array Int :=
+  match j with
+  | .arr xs => xs.filterMap fun x => (x.getObjValAs? Int "id").toOption
+  | _ => #[]
+
+private def inheritedVisibilityChecks : IO (List (String × Bool)) := do
+  let path : System.FilePath := "/tmp/issues-visibility-test.sqlite"
+  for suffix in ["", "-wal", "-shm"] do
+    try IO.FS.removeFile (path.toString ++ suffix) catch _ => pure ()
+  let ctx ← AppContext.create { dbPath := path }
+  let (staff, member, outsider, root, child, grandchild, pub, pubChild, pubSecret) ← ctx.withDb fun db => do
+    let staff ← createGroup db { name := "staff" }
+    let others ← createGroup db { name := "others" }
+    let member ← createActor db { email := "m@x.io", displayName := "M", groups := #[staff.id] }
+    let outsider ← createActor db { email := "o@x.io", displayName := "O", groups := #[others.id] }
+    -- A restricted root with public descendants two levels down: the shape `taxis issue split`
+    -- produces when nobody thinks to copy the visibility down.
+    let root ← createIssue db { title := "secret root", visibility := #[staff.id] }
+    let child ← createIssue db { title := "secret child", parent := some root.id }
+    let grandchild ← createIssue db { title := "secret grandchild", parent := some child.id }
+    -- A public tree, with one restricted leaf in it.
+    let pub ← createIssue db { title := "open root" }
+    let pubChild ← createIssue db { title := "open child", parent := some pub.id }
+    let pubSecret ← createIssue db { title := "secret leaf", parent := some pub.id,
+                                     visibility := #[staff.id] }
+    let _ ← createComment db grandchild.id (some member.id) { body := "secret comment" }
+    addParticipant db grandchild.id outsider.id
+    fanOutNotification db grandchild.id none "comment"
+    pure (staff, member, outsider, root, child, grandchild, pub, pubChild, pubSecret)
+  let _ := staff
+  let get (actor : Option Actor) (segments : List String) (query : List (String × String) := []) :
+      IO (Option Json) := do
+    let req : Req := { method := .get, segments, query := fun k => query.lookup k, body := "", actor }
+    match ← (dispatch ctx req).run with
+    | .ok r => pure (some r.body)
+    | .error _ => pure none
+  let issue (i : Issue) : List String := ["issues", toString i.id.val]
+  let anyIds (j : Option Json) : Array Int := (j.map jsonIds).getD #[]
+  let ids (is : List Issue) : Array Int := is.toArray.map (·.id.val.toInt)
+  let sameSet (a b : Array Int) : Bool := a.size == b.size && a.all b.contains
+  let m := some member
+  let o := some outsider
+  let mut out : List (String × Bool) := []
+  -- Hidden parent hides child; hidden grandparent hides grandchild.
+  out := out ++ [
+    ("restricted root hidden from an outsider", (← get o (issue root)).isNone),
+    ("child of a hidden parent is hidden", (← get o (issue child)).isNone),
+    ("grandchild of a hidden grandparent is hidden", (← get o (issue grandchild)).isNone),
+    ("…and from an anonymous reader", (← get none (issue grandchild)).isNone),
+    ("hidden child's comments are hidden", (← get o (issue child ++ ["comments"])).isNone),
+    ("hidden grandchild's comments are hidden", (← get o (issue grandchild ++ ["comments"])).isNone),
+    ("hidden grandchild's checks are hidden", (← get o (issue grandchild ++ ["checks"])).isNone),
+    ("hidden grandchild's history is hidden", (← get o (issue grandchild ++ ["events"])).isNone),
+    ("hidden grandchild has no ancestor trail",
+      anyIds (← get o (issue grandchild ++ ["ancestors"])) == #[]),
+    ("outsider is not notified through a hidden issue",
+      anyIds (← get o ["me", "notifications"]) == #[]),
+    ("…and the unread count agrees",
+      ((← get o ["me", "notifications", "unread-count"]).bind
+        (·.getObjValAs? Nat "count" |>.toOption)) == some 0)]
+  -- A visible chain stays visible.
+  out := out ++ [
+    ("member sees the restricted root", (← get m (issue root)).isSome),
+    ("member sees its grandchild", (← get m (issue grandchild)).isSome),
+    ("member sees the grandchild's comments",
+      (anyIds (← get m (issue grandchild ++ ["comments"]))).size == 1),
+    ("member's trail names the whole chain",
+      anyIds (← get m (issue grandchild ++ ["ancestors"])) == ids [root, child]),
+    ("a public chain stays visible to anyone", (← get none (issue pubChild)).isSome)]
+  -- Every list agrees with the single-issue reads.
+  let outsiderSees := ids [pub, pubChild]
+  let memberSees := ids [root, child, grandchild, pub, pubChild, pubSecret]
+  out := out ++ [
+    ("issue list omits hidden descendants", sameSet (anyIds (← get o ["issues"])) outsiderSees),
+    ("issue list shows a member the whole chain", sameSet (anyIds (← get m ["issues"])) memberSees),
+    ("a search does not find a hidden descendant",
+      anyIds (← get o ["issues"] [("q", "secret")]) == #[]),
+    ("filtering by a hidden parent finds nothing",
+      anyIds (← get o ["issues"] [("parent", toString child.id.val)]) == #[]),
+    ("naming index omits hidden descendants",
+      sameSet (anyIds (← get o ["issues", "index"])) outsiderSees),
+    ("naming index cannot be asked for a hidden id",
+      anyIds (← get o ["issues", "index"] [("ids", s!"{child.id.val},{grandchild.id.val}")]) == #[]),
+    ("graph omits hidden descendants",
+      sameSet ((← get o ["graph"]).bind (·.getObjVal? "nodes" |>.toOption) |>.map jsonIds |>.getD #[])
+        outsiderSees)]
+  -- `GET /issues?limit=` used to filter after limiting, so a page could come back short of rows
+  -- that existed.
+  let limited := anyIds (← get o ["issues"] [("limit", "2")])
+  out := out ++ [("a limited list is filled with visible rows", sameSet limited outsiderSees)]
+  -- The page: counts match the rows, and paging one row at a time walks exactly the visible set.
+  let page ← get o ["issues", "page"]
+  let total := page.bind (·.getObjValAs? Nat "total" |>.toOption)
+  let openCount := page.bind (fun p => (p.getObjVal? "stateCounts").toOption) |>.bind
+    (·.getObjValAs? Nat "open" |>.toOption)
+  out := out ++ [
+    ("page total counts only visible issues", total == some outsiderSees.size),
+    ("page state counts agree with the total", openCount == some outsiderSees.size),
+    ("page rows are the visible issues",
+      sameSet (((page.bind (·.getObjVal? "issues" |>.toOption)).map jsonIds).getD #[]) outsiderSees)]
+  let mut walked : Array Int := #[]
+  let mut cursor : Option String := none
+  for _ in [0:10] do
+    let q := [("limit", "1")] ++ (cursor.map (fun c => [("cursor", c)])).getD []
+    let p ← get o ["issues", "page"] q
+    walked := walked ++ (((p.bind (·.getObjVal? "issues" |>.toOption)).map jsonIds).getD #[])
+    cursor := p.bind (·.getObjValAs? String "nextCursor" |>.toOption)
+    if cursor.isNone then break
+  out := out ++ [("paging one row at a time walks exactly the visible set",
+    walked.size == outsiderSees.size && sameSet walked outsiderSees)]
+  -- A child count names only the children the reader may see, so the tree does not offer to unfold
+  -- into nothing, nor count what it hides.
+  let childCountOf (j : Option Json) (i : Issue) : Option Nat := do
+    let rows ← (← j).getObjVal? "issues" |>.toOption
+    let .arr rs := rows | none
+    let r ← rs.find? (fun r => (r.getObjValAs? Int "id").toOption == some i.id.val.toInt)
+    (r.getObjValAs? Nat "childCount").toOption
+  out := out ++ [
+    ("child count leaves out a hidden child", childCountOf page pub == some 1),
+    ("member's child count includes it", childCountOf (← get m ["issues", "page"]) pub == some 2)]
+  -- Siblings embedded in the detail view only count what the reader may see.
+  let sibCount (j : Option Json) : Option Nat :=
+    j.bind (·.getObjVal? "siblings" |>.toOption) |>.bind (·.getObjValAs? Nat "count" |>.toOption)
+  out := out ++ [
+    ("sibling count leaves out a hidden sibling", sibCount (← get o (issue pubChild)) == some 1),
+    ("member's sibling count includes it", sibCount (← get m (issue pubChild)) == some 2)]
+  -- Writes treat a hidden issue as absent too: most of them answer with what they changed.
+  let send (actor : Option Actor) (method : Std.Http.Method) (segments : List String) (body : String) :
+      IO Bool := do
+    let req : Req := { method, segments, query := fun _ => none, body, actor }
+    pure (match ← (dispatch ctx req).run with | .ok _ => true | .error _ => false)
+  out := out ++ [
+    ("an outsider cannot edit a hidden descendant",
+      !(← send o .patch (issue grandchild) (Json.mkObj [("title", "x")]).compress)),
+    ("an outsider cannot comment on a hidden descendant",
+      !(← send o .post (issue grandchild ++ ["comments"]) (Json.mkObj [("body", "x")]).compress)),
+    ("an outsider cannot file an issue under a hidden parent",
+      !(← send o .post ["issues"] (Json.mkObj [("title", "x"), ("parent", toJson child.id)]).compress)),
+    ("an outsider cannot move an issue under a hidden parent",
+      !(← send o .patch (issue pubChild) (Json.mkObj [("parent", toJson child.id)]).compress)),
+    ("an outsider cannot delete a hidden descendant", !(← send o .delete (issue grandchild) "")),
+    ("the grandchild survived", (← get m (issue grandchild)).isSome),
+    ("a member can edit it", ← send m .patch (issue grandchild) (Json.mkObj [("title", "secret gc")]).compress)]
+  pure out
+
 set_option maxRecDepth 4000 in
 def main : IO Unit := do
   let failures ← IO.mkRef 0
@@ -305,9 +456,9 @@ def main : IO Unit := do
   let _ ← updateIssue db child.id { parent := some (some parent.id) }
 
   -- search + filter
-  let found ← listIssues db none none (some "Child") none
+  let found ← listIssues db none none none (some "Child") none
   check "search finds child" (found.any (·.title == "Child"))
-  let openOnly ← listIssues db (some .open) none none none
+  let openOnly ← listIssues db none (some .open) none none none
   check "state filter" (openOnly.size == 3)
 
   -- artifacts + checks
@@ -893,6 +1044,9 @@ def main : IO Unit := do
   check "private hidden from anon" (!visibleTo none priv)
   check "private visible to member" (visibleTo (some member) priv)
   check "private hidden from outsider" (!visibleTo (some outsider) priv)
+
+  IO.println "Inherited visibility"
+  for (name, ok) in ← inheritedVisibilityChecks do check name ok
 
   IO.println "Timestamp formatting"
   let iso (s : Int64) : String := Client.epochToIso8601Pure ⟨s⟩

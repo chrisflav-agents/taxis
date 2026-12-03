@@ -23,7 +23,12 @@ taxis is an extensible issue tracker built in Lean 4, with a REST API backend an
 
 - **Actors** — people or bots; only those with a linked Google account (or an API token) can
   authenticate. An actor flagged as a **bot** is shown with a 🤖 marker wherever its name appears.
-- **Groups** — sets of actors used as a visibility filter.
+- **Groups** — sets of actors used as a visibility filter. An issue restricted to some groups is
+  hidden from everyone outside them, and so is everything filed under it: visibility is inherited
+  down the parent relation, so an issue is visible only if it and every one of its ancestors is.
+  A hidden issue is absent everywhere — lists, search, the tree, the graph, breadcrumbs, sibling
+  counts, notifications — and its comments, checks, artifacts and history with it; reading or
+  changing it answers `404`, as for an issue that does not exist.
 - **Labels** — reusable named tags (name + description), managed on their own page; an issue
   can carry any number of them.
 - **Issues** — title, description, **goal** (a short condition that must be fulfilled to complete
@@ -452,7 +457,8 @@ it resolves `PR#123` against that repository; attach a different one lower down 
 attachment wins.
 Whether a kind names a repository is the kind's own business, an optional `repo?` on its
 `ArtifactHandler`, so a kind added later joins in with no change to the core. A repository is never
-inherited through an ancestor you cannot see, the same rule the breadcrumb trail follows.
+inherited through an ancestor you cannot see — and since visibility is inherited too, an issue
+you can see has no such ancestor.
 
 Nothing is guessed. A `PR#123` on an issue with no repository anywhere above it stays the text it
 was written as, and so does one whose repository is on a forge that does not spell pull requests

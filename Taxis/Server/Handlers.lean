@@ -123,17 +123,21 @@ def deleteLabelH (ctx : AppContext) (id : Int64) : ApiM ApiResponse := do
 
 /-! ## Issues -/
 
-/-- Visibility filter, over the groups alone: visible if the set is empty (public) or the actor
-    belongs to one of them. No inheritance from parents in this version. Stated over the groups
-    rather than over an `Issue` so the naming index, which carries nothing else, can be filtered by
-    the same rule as the issues themselves. -/
+/-- An issue's *own* visibility rule, over its groups alone: visible if the set is empty (public)
+    or the actor belongs to one of them.
+
+    Not the whole rule. Visibility is inherited down the containment tree — an issue is visible
+    only if every ancestor is too — so whether a reader may see an issue is decided in the database,
+    where the ancestors are (`Db.issueVisible` for one issue, `Db.visibilitySql` for a list). This
+    is the per-issue half of it, for callers that already hold the issue. -/
 def visibleToGroups (actor : Option Actor) (visibility : Array GroupId) : Bool :=
   visibility.isEmpty ||
     (match actor with
      | none => false
      | some a => visibility.any (fun g => a.groups.contains g))
 
-/-- Whether `actor` may see `issue`. -/
+/-- Whether `issue`'s own visibility groups admit `actor`; see `visibleToGroups` for why that is
+    not the whole answer. -/
 def visibleTo (actor : Option Actor) (issue : Issue) : Bool :=
   visibleToGroups actor issue.visibility
 
@@ -155,8 +159,9 @@ def listIssuesH (ctx : AppContext) (req : Req) : ApiM ApiResponse := do
   let parent := (req.query "parent").bind (·.toInt?) |>.map (fun n => (⟨Int64.ofInt n⟩ : IssueId))
   let limit := (req.query "limit").bind (·.toNat?)
   let offset := (req.query "offset").bind (·.toNat?) |>.getD 0
-  let issues ← ctx.readM (fun db => Db.listIssues db state labelId q assignee parent limit offset)
-  let visible := issues.filter (visibleTo req.actor)
+  -- Filtered in SQL, before `limit`/`offset` apply, so a page is short only at the end.
+  let visible ← ctx.readM (fun db =>
+    Db.listIssues db (req.actor.map (·.groups)) state labelId q assignee parent limit offset)
   if req.query "summary" == some "1" then
     ok (Json.arr (visible.map (fun i => dropKeys summaryDroppedFields (toJson i))))
   else
@@ -269,9 +274,40 @@ private def ensureVisibilityAllowed (actor : Actor) (vis : Array GroupId) : ApiM
       unless actor.groups.contains g do
         fail (.forbidden "you can only restrict visibility to groups you belong to")
 
+/-- Fail with `404` unless issue `id` exists and `actor` may see it (inheritance included).
+
+    For the writes. An issue hidden from a reader is one they cannot change either: most writes
+    answer with what they changed, so a write that went through would read the issue back to
+    them, and one refused with anything but `404` would confirm the issue exists. -/
+private def ensureIssueVisible (ctx : AppContext) (id : IssueId) (actor : Option Actor) :
+    ApiM Unit := do
+  unless ← ctx.readM (Db.issueVisible · id (actor.map (·.groups))) do
+    fail (.notFound s!"issue {id.val} not found")
+
+/-- `ensureIssueVisible` for something attached to an issue — an artifact, a check, a comment —
+    found by its own id. `what` names it in the `404`, which is the same one a missing id gets. A
+    missing attachment passes, for the handler to report the way it always has. -/
+private def ensureAttachedVisible (ctx : AppContext) (issueOf : Db.Conn → IO (Option IssueId))
+    (actor : Option Actor) (what : String) : ApiM Unit := do
+  let visible ← ctx.readM fun db => do
+    match ← issueOf db with
+    | some i => Db.issueVisible db i (actor.map (·.groups))
+    | none => pure true
+  unless visible do fail (.notFound s!"{what} not found")
+
+/-- A new issue may only be filed under a parent its creator can see: filing under a hidden one
+    would hide the new issue from its own creator, and the refusal must not differ from the one an
+    absent parent gets. -/
+private def ensureParentVisible (ctx : AppContext) (parent : Option IssueId) (actor : Option Actor) :
+    ApiM Unit := do
+  if let some p := parent then
+    unless ← ctx.readM (Db.issueVisible · p (actor.map (·.groups))) do
+      fail (.unprocessable s!"parent issue {p.val} not found")
+
 def createIssueH (ctx : AppContext) (req : Req) : ApiM ApiResponse := do
   let input ← parseBody IssueInput req.body
   if let some actor := req.actor then ensureVisibilityAllowed actor input.visibility
+  ensureParentVisible ctx input.parent req.actor
   let creatorId := req.actor.map (·.id)
   created (toJson (← ctx.dbM (Db.createIssue · input creatorId)))
 
@@ -288,11 +324,14 @@ def toArtifactView (a : Artifact) : IO ArtifactView := do
     them: leaving them out is what made every issue page fetch a naming index of the entire
     tracker, and both are bounded — a chain is a handful of rows and the neighbours are two. -/
 private def loadDetail (db : Db.Conn) (id : IssueId) (actor : Option Actor) : IO (Option IssueDetail) := do
+  let groups := actor.map (·.groups)
+  -- Hidden issues — restricted themselves, or filed under something restricted — are absent, as
+  -- if they did not exist. Checked before anything is read, so nothing below runs for them.
+  unless ← Db.issueVisible db id groups do return none
   match ← Db.getIssue db id with
   | none => pure none
   | some issue =>
     let actorId := actor.map (·.id)
-    let groups := actor.map (·.groups)
     let assignedActors ← issue.assignees.filterMapM (Db.getActor db ·)
     let issueLabels ← issue.labels.filterMapM (Db.getLabel db ·)
     let attachedArtifacts ← (← Db.issueArtifacts db id).mapM toArtifactView
@@ -310,17 +349,14 @@ private def loadDetail (db : Db.Conn) (id : IssueId) (actor : Option Actor) : IO
 
 def getIssueH (ctx : AppContext) (id : Int64) (actor : Option Actor) : ApiM ApiResponse := do
   match ← ctx.readM (loadDetail · ⟨id⟩ actor) with
-  | some d =>
-    -- Hide non-visible issues as if they did not exist.
-    if visibleTo actor d.issue then ok (toJson d)
-    else fail (.notFound s!"issue {id} not found")
+  | some d => ok (toJson d)
   | none => fail (.notFound s!"issue {id} not found")
 
 /-- The containment path above an issue, root first, excluding the issue itself.
 
     Its own route as well as a field on the detail response, because the issue list needs it for an
     issue it is not otherwise reading: filtered to one parent's children, the trail names the chain
-    down to that parent. -/
+    down to that parent. Empty for an issue the reader may not see. -/
 def issueAncestorsH (ctx : AppContext) (id : Int64) (actor : Option Actor) : ApiM ApiResponse := do
   ok (toJson (← ctx.readM (Db.issueAncestors · ⟨id⟩ (actor.map (·.groups)))))
 
@@ -336,7 +372,9 @@ private def ensureChecksAllowCompletion (ctx : AppContext) (id : Int64) (req : R
       fail (.unprocessable s!"cannot mark completed: {failing.size} check(s) not passing ({kinds})")
 
 def updateIssueH (ctx : AppContext) (id : Int64) (req : Req) : ApiM ApiResponse := do
+  ensureIssueVisible ctx ⟨id⟩ req.actor
   let upd ← parseBody IssueUpdate req.body
+  if let some p := upd.parent then ensureParentVisible ctx p req.actor
   match req.actor, upd.visibility with
   | some actor, some vis => ensureVisibilityAllowed actor vis
   | _, _ => pure ()
@@ -346,23 +384,30 @@ def updateIssueH (ctx : AppContext) (id : Int64) (req : Req) : ApiM ApiResponse 
   | some i => ok (toJson i)
   | none => fail (.notFound s!"issue {id} not found")
 
-def deleteIssueH (ctx : AppContext) (id : Int64) : ApiM ApiResponse := do
+def deleteIssueH (ctx : AppContext) (id : Int64) (actor : Option Actor) : ApiM ApiResponse := do
+  ensureIssueVisible ctx ⟨id⟩ actor
   if ← ctx.dbM (Db.deleteIssue · ⟨id⟩) then
     ok (Json.mkObj [("deleted", true)])
   else fail (.notFound s!"issue {id} not found")
 
+/-- Run `act` only if issue `id` exists and `actor` may see it (inheritance included); `none`
+    otherwise. What every read of something hanging off one issue — its history, comments,
+    checks — goes through, so a hidden issue's attachments are as absent as the issue itself. -/
+private def readIfVisible (db : Db.Conn) (id : IssueId) (actor : Option Actor) (act : Db.Conn → IO α) :
+    IO (Option α) := do
+  if ← Db.issueVisible db id (actor.map (·.groups)) then some <$> act db else pure none
+
 /-- The recorded history (audit trail) of an issue, oldest first. Only returned for a visible
     issue, so hidden issues do not leak their activity. -/
 def listEventsH (ctx : AppContext) (id : Int64) (actor : Option Actor) : ApiM ApiResponse := do
-  match ← ctx.readM (fun db => do pure (← Db.getIssue db ⟨id⟩, ← Db.issueEvents db ⟨id⟩)) with
-  | (some issue, events) =>
-    if visibleTo actor issue then ok (toJson events)
-    else fail (.notFound s!"issue {id} not found")
-  | (none, _) => fail (.notFound s!"issue {id} not found")
+  match ← ctx.readM (readIfVisible · ⟨id⟩ actor (Db.issueEvents · ⟨id⟩)) with
+  | some events => ok (toJson events)
+  | none => fail (.notFound s!"issue {id} not found")
 
 /-! ## Artifacts -/
 
 def createArtifactH (ctx : AppContext) (issueId : Int64) (req : Req) : ApiM ApiResponse := do
+  ensureIssueVisible ctx ⟨issueId⟩ req.actor
   let input ← parseBody ArtifactInput req.body
   let label ← match ← liftIO (Plugins.artifactHandler? input.kind) with
     | none => fail (.unprocessable s!"unknown artifact kind '{input.kind}'")
@@ -385,6 +430,7 @@ def createArtifactH (ctx : AppContext) (issueId : Int64) (req : Req) : ApiM ApiR
     so the body needs only the new payload — but a body that repeats the kind is accepted as long
     as it agrees, which is what a client round-tripping the artifact will send. -/
 def updateArtifactH (ctx : AppContext) (id : Int64) (req : Req) : ApiM ApiResponse := do
+  ensureAttachedVisible ctx (Db.artifactIssue · ⟨id⟩) req.actor s!"artifact {id}"
   match ← ctx.dbM (Db.getArtifact · ⟨id⟩) with
   | none => fail (.notFound s!"artifact {id} not found")
   | some art =>
@@ -413,6 +459,7 @@ def updateArtifactH (ctx : AppContext) (id : Int64) (req : Req) : ApiM ApiRespon
     | _ => fail (.notFound s!"artifact {id} not found")
 
 def deleteArtifactH (ctx : AppContext) (id : Int64) (req : Req) : ApiM ApiResponse := do
+  ensureAttachedVisible ctx (Db.artifactIssue · ⟨id⟩) req.actor s!"artifact {id}"
   let actorId := req.actor.map (·.id)
   match ← ctx.dbM (fun db => do
       match ← Db.getArtifact db ⟨id⟩, ← Db.artifactIssue db ⟨id⟩ with
@@ -427,10 +474,14 @@ def deleteArtifactH (ctx : AppContext) (id : Int64) (req : Req) : ApiM ApiRespon
 
 /-! ## Checks -/
 
-def listChecksH (ctx : AppContext) (issueId : Int64) : ApiM ApiResponse := do
-  ok (toJson (← ctx.readM (Db.issueChecks · ⟨issueId⟩)))
+/-- The checks on an issue. Only for a visible issue, as with its history. -/
+def listChecksH (ctx : AppContext) (issueId : Int64) (actor : Option Actor) : ApiM ApiResponse := do
+  match ← ctx.readM (readIfVisible · ⟨issueId⟩ actor (Db.issueChecks · ⟨issueId⟩)) with
+  | some checks => ok (toJson checks)
+  | none => fail (.notFound s!"issue {issueId} not found")
 
 def createCheckH (ctx : AppContext) (issueId : Int64) (req : Req) : ApiM ApiResponse := do
+  ensureIssueVisible ctx ⟨issueId⟩ req.actor
   let input ← parseBody CheckInput req.body
   match ← liftIO (Plugins.checkHandler? input.kind) with
   | none => fail (.unprocessable s!"unknown check kind '{input.kind}'")
@@ -451,6 +502,7 @@ def createCheckH (ctx : AppContext) (issueId : Int64) (req : Req) : ApiM ApiResp
 /-- Edit an attached check's config. As with artifacts the kind is fixed; the check goes back to
     `pending` because its stored result described the config it had before. -/
 def updateCheckH (ctx : AppContext) (id : Int64) (req : Req) : ApiM ApiResponse := do
+  ensureAttachedVisible ctx (Db.checkIssue · ⟨id⟩) req.actor s!"check {id}"
   match ← ctx.dbM (Db.getCheck · ⟨id⟩) with
   | none => fail (.notFound s!"check {id} not found")
   | some chk =>
@@ -480,6 +532,7 @@ def updateCheckH (ctx : AppContext) (id : Int64) (req : Req) : ApiM ApiResponse 
     | _ => fail (.notFound s!"check {id} not found")
 
 def deleteCheckH (ctx : AppContext) (id : Int64) (req : Req) : ApiM ApiResponse := do
+  ensureAttachedVisible ctx (Db.checkIssue · ⟨id⟩) req.actor s!"check {id}"
   let actorId := req.actor.map (·.id)
   match ← ctx.dbM (fun db => do
       match ← Db.getCheck db ⟨id⟩, ← Db.checkIssue db ⟨id⟩ with
@@ -493,7 +546,8 @@ def deleteCheckH (ctx : AppContext) (id : Int64) (req : Req) : ApiM ApiResponse 
   | _ => fail (.notFound s!"check {id} not found")
 
 /-- Evaluate a check now and return its updated state. -/
-def runCheckH (ctx : AppContext) (id : Int64) : ApiM ApiResponse := do
+def runCheckH (ctx : AppContext) (id : Int64) (actor : Option Actor) : ApiM ApiResponse := do
+  ensureAttachedVisible ctx (Db.checkIssue · ⟨id⟩) actor s!"check {id}"
   match ← ctx.dbM (Checks.runCheck · ⟨id⟩) with
   | some c => ok (toJson c)
   | none => fail (.notFound s!"check {id} not found")
@@ -521,13 +575,12 @@ def graphH (ctx : AppContext) (actor : Option Actor) : ApiM ApiResponse := do
     nobody has attached. -/
 def repoGraphH (ctx : AppContext) (req : Req) : ApiM ApiResponse := do
   let (issues, artifacts) ← ctx.readM (fun db => do
-    let issues ← Db.listIssues db none none none none
+    let issues ← Db.listIssueIndex db (req.actor.map (·.groups))
     let artifacts ← Db.artifactsOfKind db "repository"
     pure (issues, artifacts))
   -- A repository enters the graph only through an issue the requester may see, so the graph
-  -- can't disclose which repositories a restricted issue is about.
-  let visible : Std.HashSet Int64 :=
-    (issues.filter (visibleTo req.actor)).foldl (fun s i => s.insert i.id.val) {}
+  -- can't disclose which repositories a restricted issue (or one filed under it) is about.
+  let visible : Std.HashSet Int64 := issues.foldl (fun s i => s.insert i.id.val) {}
   let mine := artifacts.filter (fun (issueId, _) => visible.contains issueId.val)
   let external := match req.query "external" with
     | some v => v == "1" || v == "true"
@@ -619,10 +672,14 @@ def importGdocH (ctx : AppContext) (req : Req) : ApiM ApiResponse := do
 
 /-! ## Comments -/
 
-def listCommentsH (ctx : AppContext) (issueId : Int64) : ApiM ApiResponse := do
-  ok (toJson (← ctx.readM (Db.issueComments · ⟨issueId⟩)))
+/-- The comments on an issue. Only for a visible issue, as with its history. -/
+def listCommentsH (ctx : AppContext) (issueId : Int64) (actor : Option Actor) : ApiM ApiResponse := do
+  match ← ctx.readM (readIfVisible · ⟨issueId⟩ actor (Db.issueComments · ⟨issueId⟩)) with
+  | some comments => ok (toJson comments)
+  | none => fail (.notFound s!"issue {issueId} not found")
 
 def createCommentH (ctx : AppContext) (issueId : Int64) (req : Req) : ApiM ApiResponse := do
+  ensureIssueVisible ctx ⟨issueId⟩ req.actor
   let input ← parseBody CommentInput req.body
   -- An approving review needs no explanation ("LGTM" is implied by the approval itself); every
   -- other comment, including a request-changes review, must say something.
@@ -643,6 +700,8 @@ private def mayModifyComment (actor : Option Actor) (c : Comment) : Bool :=
   isAuthor || isAdmin
 
 def updateCommentH (ctx : AppContext) (id : Int64) (req : Req) : ApiM ApiResponse := do
+  ensureAttachedVisible ctx (fun db => do pure ((← Db.getComment db ⟨id⟩).map (·.issueId)))
+    req.actor s!"comment {id}"
   match ← ctx.dbM (Db.getComment · ⟨id⟩) with
   | none => fail (.notFound s!"comment {id} not found")
   | some c =>
@@ -662,6 +721,8 @@ def updateCommentH (ctx : AppContext) (id : Int64) (req : Req) : ApiM ApiRespons
     | none => fail (.notFound s!"comment {id} not found")
 
 def deleteCommentH (ctx : AppContext) (id : Int64) (req : Req) : ApiM ApiResponse := do
+  ensureAttachedVisible ctx (fun db => do pure ((← Db.getComment db ⟨id⟩).map (·.issueId)))
+    req.actor s!"comment {id}"
   match ← ctx.dbM (Db.getComment · ⟨id⟩) with
   | none => fail (.notFound s!"comment {id} not found")
   | some c =>
@@ -683,6 +744,7 @@ def subscribeH (ctx : AppContext) (issueId : Int64) (req : Req) : ApiM ApiRespon
   match req.actor with
   | none => fail (.unauthorized "authentication required")
   | some a =>
+    ensureIssueVisible ctx ⟨issueId⟩ req.actor
     match ← ctx.dbM (Db.getIssue · ⟨issueId⟩) with
     | none => fail (.notFound s!"issue {issueId} not found")
     | some _ =>
@@ -712,12 +774,13 @@ def listNotificationsH (ctx : AppContext) (req : Req) : ApiM ApiResponse := do
     let limit := (req.query "limit").bind (·.toNat?)
     let offset := (req.query "offset").bind (·.toNat?) |>.getD 0
     ok (toJson (← ctx.readM (fun db =>
-      Db.listNotifications db a.id readFilter kind doneFilter parentId labelId q sortAsc limit offset)))
+      Db.listNotifications db a.id (some a.groups) readFilter kind doneFilter parentId labelId q
+        sortAsc limit offset)))
 
 def unreadNotificationCountH (ctx : AppContext) (req : Req) : ApiM ApiResponse := do
   match req.actor with
   | none => fail (.unauthorized "authentication required")
-  | some a => ok (Json.mkObj [("count", toJson (← ctx.readM (Db.unreadNotificationCount · a.id)))])
+  | some a => ok (Json.mkObj [("count", toJson (← ctx.readM (Db.unreadNotificationCount · a.id (some a.groups))))])
 
 def markNotificationReadH (ctx : AppContext) (id : Int64) (req : Req) : ApiM ApiResponse := do
   match req.actor with
@@ -755,6 +818,7 @@ def requestReviewH (ctx : AppContext) (issueId : Int64) (req : Req) : ApiM ApiRe
   match req.actor with
   | none => fail (.unauthorized "authentication required")
   | some requester =>
+    ensureIssueVisible ctx ⟨issueId⟩ req.actor
     let body ← parseBody ReviewRequestReq req.body
     match ← ctx.dbM (Db.getIssue · ⟨issueId⟩) with
     | none => fail (.notFound s!"issue {issueId} not found")
@@ -941,7 +1005,7 @@ def mcpCallTool (ctx : AppContext) (req : Req) (name : String) (args : Json) : A
     | none => pure ("missing or invalid 'id'", true)
   | "taxis_delete_issue" =>
     match mcpArgId args with
-    | some id => mcpRunTool (deleteIssueH ctx id)
+    | some id => mcpRunTool (deleteIssueH ctx id req.actor)
     | none => pure ("missing or invalid 'id'", true)
   | "taxis_add_comment" =>
     match mcpArgId args with
@@ -949,7 +1013,7 @@ def mcpCallTool (ctx : AppContext) (req : Req) (name : String) (args : Json) : A
     | none => pure ("missing or invalid 'id'", true)
   | "taxis_list_comments" =>
     match mcpArgId args with
-    | some id => mcpRunTool (listCommentsH ctx id)
+    | some id => mcpRunTool (listCommentsH ctx id req.actor)
     | none => pure ("missing or invalid 'id'", true)
   | "taxis_issue_events" =>
     match mcpArgId args with
@@ -1098,20 +1162,20 @@ def dispatch (ctx : AppContext) (req : Req) : ApiM ApiResponse := do
   | .get, ["issues", id] => getIssueH ctx (← Req.parseId id) req.actor
   | .get, ["issues", id, "ancestors"] => issueAncestorsH ctx (← Req.parseId id) req.actor
   | .patch, ["issues", id] => updateIssueH ctx (← Req.parseId id) req
-  | .delete, ["issues", id] => deleteIssueH ctx (← Req.parseId id)
+  | .delete, ["issues", id] => deleteIssueH ctx (← Req.parseId id) req.actor
   | .get, ["issues", id, "events"] => listEventsH ctx (← Req.parseId id) req.actor
 
   | .post, ["issues", id, "artifacts"] => createArtifactH ctx (← Req.parseId id) req
   | .patch, ["artifacts", id] => updateArtifactH ctx (← Req.parseId id) req
   | .delete, ["artifacts", id] => deleteArtifactH ctx (← Req.parseId id) req
 
-  | .get, ["issues", id, "checks"] => listChecksH ctx (← Req.parseId id)
+  | .get, ["issues", id, "checks"] => listChecksH ctx (← Req.parseId id) req.actor
   | .post, ["issues", id, "checks"] => createCheckH ctx (← Req.parseId id) req
-  | .post, ["checks", id, "run"] => runCheckH ctx (← Req.parseId id)
+  | .post, ["checks", id, "run"] => runCheckH ctx (← Req.parseId id) req.actor
   | .patch, ["checks", id] => updateCheckH ctx (← Req.parseId id) req
   | .delete, ["checks", id] => deleteCheckH ctx (← Req.parseId id) req
 
-  | .get, ["issues", id, "comments"] => listCommentsH ctx (← Req.parseId id)
+  | .get, ["issues", id, "comments"] => listCommentsH ctx (← Req.parseId id) req.actor
   | .post, ["issues", id, "comments"] => createCommentH ctx (← Req.parseId id) req
   | .patch, ["comments", id] => updateCommentH ctx (← Req.parseId id) req
   | .delete, ["comments", id] => deleteCommentH ctx (← Req.parseId id) req
