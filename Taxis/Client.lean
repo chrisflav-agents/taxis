@@ -234,11 +234,17 @@ def ensureLabel (cfg : Config) (name : String) : IO (Except String LabelId) := d
       | .error e => return .error e
       | .ok l => return .ok l.id
 
-/-! ## Actors -/
+/-! ## Actors and groups -/
 
 /-- `GET /actors`. -/
 def listActors (cfg : Config) : IO (Except String (Array Actor)) := do
   match ← get cfg "/actors" with
+  | .error e => return .error e
+  | .ok j => return decode j
+
+/-- `GET /groups`: every group, each usable as an issue visibility group. -/
+def listGroups (cfg : Config) : IO (Except String (Array Group)) := do
+  match ← get cfg "/groups" with
   | .error e => return .error e
   | .ok j => return decode j
 
