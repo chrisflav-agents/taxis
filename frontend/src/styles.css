@@ -350,10 +350,14 @@ th.sortable.active { color: var(--accent); }
 .tree-row { display: flex; align-items: center; gap: 8px; padding: 7px 4px; border-bottom: 1px solid var(--border); }
 .tree-row:last-child { border-bottom: none; }
 .tree-row:hover { background: var(--panel-2); }
-.tree-toggle { border: none; background: none; padding: 0 4px; color: var(--muted); width: 22px; }
+.tree-toggle { border: none; background: none; padding: 0 4px; color: var(--muted); }
 .tree-toggle:hover { background: none; }
-.tree-toggle-spacer { display: inline-block; width: 22px; }
-.tree-title { font-weight: 500; }
+/* The toggle and the spacer that stands in for it are the same fixed width and never shrink: a
+   squeezed row would otherwise take the room out of whichever one it could, and the empty spacer
+   gives way first, so titles at the same depth started at different offsets. */
+.tree-toggle, .tree-toggle-spacer { flex: 0 0 22px; width: 22px; }
+.tree-toggle-spacer { display: inline-block; }
+.tree-title { font-weight: 500; min-width: 0; }
 
 /* Modal */
 .modal-overlay {
@@ -719,6 +723,11 @@ th.sortable.active { color: var(--accent); }
   /* The number sits with the title; everything that classifies the row drops to the line below. */
   .child-title { flex: 1 0 auto; min-width: calc(100% - 46px); }
   .child-state { min-width: 0; text-align: left; }
+  /* Same for the tree: the title takes the rest of the first line, so it starts right after the
+     toggle at every depth, and the badges wrap below it, indented to line up with the title. */
+  .tree-row { flex-wrap: wrap; row-gap: 4px; }
+  .tree-title { flex: 1 0 auto; min-width: calc(100% - 30px); max-width: calc(100% - 30px); }
+  .tree-title + * { margin-left: 30px; }
   .graph-viewport { height: 60vh; }
 }
 
