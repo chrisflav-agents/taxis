@@ -1,8 +1,9 @@
-import { Suspense, lazy, useEffect, useRef, useState } from "react";
+import { Suspense, lazy, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { Actor, Session } from "./types";
 import { api, paths } from "./api";
 import { cachedGet, invalidateCache } from "./cache";
 import { setCurrentActor } from "./offline";
+import { startsNewPage } from "./routeScroll";
 import { IssueList } from "./components/IssueList";
 import { AccessGate, LoginBar } from "./components/Login";
 import { NotificationBell } from "./components/NotificationBell";
@@ -54,6 +55,13 @@ function useHashRoute(): string {
     window.addEventListener("hashchange", onChange);
     return () => window.removeEventListener("hashchange", onChange);
   }, []);
+  // A new page starts at its top rather than at the previous page's scroll offset. Layout effect,
+  // so the first paint of the new page is already at the top instead of flashing mid-screen.
+  const previous = useRef(hash);
+  useLayoutEffect(() => {
+    if (startsNewPage(previous.current, hash)) window.scrollTo(0, 0);
+    previous.current = hash;
+  }, [hash]);
   return hash;
 }
 
