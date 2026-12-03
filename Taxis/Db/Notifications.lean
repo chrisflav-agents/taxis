@@ -1,4 +1,5 @@
 import Taxis.Db.Connection
+import Taxis.Db.Visibility
 
 /-!
 # Participants and notifications
@@ -68,8 +69,13 @@ private def NotificationRow.toNotification (r : NotificationRow) : Notification 
 
 /-- List `actorId`'s notifications, filtered and sorted. `readFilter`/`kind`/`doneFilter`/
     `parentId`/`labelId`/`q` narrow the result (each `none` disables that filter); `q` matches the
-    notification's issue title. `limit`/`offset` page it (a `none` limit returns everything). -/
-def listNotifications (db : Conn) (actorId : ActorId) (readFilter : Option Bool := none)
+    notification's issue title. `limit`/`offset` page it (a `none` limit returns everything).
+
+    Only notifications about issues the recipient may currently see (`actorGroups` are theirs; see
+    `Db.Visibility`): a participant who has since lost sight of an issue — restricted, or filed
+    under something restricted — must not keep reading its title here. -/
+def listNotifications (db : Conn) (actorId : ActorId) (actorGroups : Option (Array GroupId))
+    (readFilter : Option Bool := none)
     (kind : Option String := none) (doneFilter : Option Bool := none)
     (parentId : Option IssueId := none) (labelId : Option LabelId := none) (q : Option String := none)
     (sortAsc : Bool := false) (limit : Option Nat := none) (offset : Nat := 0) :
@@ -77,38 +83,47 @@ def listNotifications (db : Conn) (actorId : ActorId) (readFilter : Option Bool 
   let lim : Int64 := match limit with | some n => Int64.ofNat n | none => -1
   let off : Int64 := Int64.ofNat offset
   let qlike := q.map (fun s => "%" ++ s ++ "%")
-  let rows ← if sortAsc then
-      (← db query!"
-        SELECT n.id, n.actor_id, n.issue_id, i.title, n.kind, n.data, n.read, n.done, n.created_at
-        FROM notifications n JOIN issues i ON i.id = n.issue_id
-        WHERE n.actor_id = {actorId}
-          AND ({readFilter} IS NULL OR n.read = {readFilter})
-          AND ({kind} IS NULL OR n.kind = {kind})
-          AND ({doneFilter} IS NULL OR n.done = {doneFilter})
-          AND ({parentId} IS NULL OR i.parent_id = {parentId})
-          AND ({labelId} IS NULL OR i.id IN (SELECT issue_id FROM issue_labels WHERE label_id = {labelId}))
-          AND ({qlike} IS NULL OR i.title LIKE {qlike})
-        ORDER BY n.id ASC
-        LIMIT {lim} OFFSET {off}" as NotificationRow).toArray
-    else
-      (← db query!"
-        SELECT n.id, n.actor_id, n.issue_id, i.title, n.kind, n.data, n.read, n.done, n.created_at
-        FROM notifications n JOIN issues i ON i.id = n.issue_id
-        WHERE n.actor_id = {actorId}
-          AND ({readFilter} IS NULL OR n.read = {readFilter})
-          AND ({kind} IS NULL OR n.kind = {kind})
-          AND ({doneFilter} IS NULL OR n.done = {doneFilter})
-          AND ({parentId} IS NULL OR i.parent_id = {parentId})
-          AND ({labelId} IS NULL OR i.id IN (SELECT issue_id FROM issue_labels WHERE label_id = {labelId}))
-          AND ({qlike} IS NULL OR i.title LIKE {qlike})
-        ORDER BY n.id DESC
-        LIMIT {lim} OFFSET {off}" as NotificationRow).toArray
+  let order := if sortAsc then "ASC" else "DESC"
+  let stmt ← SQLite.prepare db (
+    "SELECT n.id, n.actor_id, n.issue_id, i.title, n.kind, n.data, n.read, n.done, n.created_at
+     FROM notifications n JOIN issues i ON i.id = n.issue_id
+     WHERE n.actor_id = ?1
+       AND (?2 IS NULL OR n.read = ?2)
+       AND (?3 IS NULL OR n.kind = ?3)
+       AND (?4 IS NULL OR n.done = ?4)
+       AND (?5 IS NULL OR i.parent_id = ?5)
+       AND (?6 IS NULL OR i.id IN (SELECT issue_id FROM issue_labels WHERE label_id = ?6))
+       AND (?7 IS NULL OR i.title LIKE ?7)
+       AND (" ++ visibilitySql actorGroups "n.issue_id" ++ ")
+     ORDER BY n.id " ++ order ++ "
+     LIMIT ?8 OFFSET ?9")
+  SQLite.NullableQueryParam.bind stmt 1 (some actorId.val)
+  SQLite.NullableQueryParam.bind stmt 2 (readFilter.map (if · then (1 : Int64) else 0))
+  SQLite.NullableQueryParam.bind stmt 3 kind
+  SQLite.NullableQueryParam.bind stmt 4 (doneFilter.map (if · then (1 : Int64) else 0))
+  SQLite.NullableQueryParam.bind stmt 5 (parentId.map (·.val))
+  SQLite.NullableQueryParam.bind stmt 6 (labelId.map (·.val))
+  SQLite.NullableQueryParam.bind stmt 7 qlike
+  SQLite.NullableQueryParam.bind stmt 8 (some lim)
+  SQLite.NullableQueryParam.bind stmt 9 (some off)
+  let rows ← (stmt.resultsAs NotificationRow).toArray
   pure (rows.map NotificationRow.toNotification)
 
-/-- Number of unread notifications for `actorId`. -/
-def unreadNotificationCount (db : Conn) (actorId : ActorId) : IO Nat := do
-  let rows ← (← db query!"SELECT id FROM notifications WHERE actor_id = {actorId} AND read = 0" as NotificationId).toArray
-  pure rows.size
+private structure CountRow where
+  n : Int64
+deriving SQLite.Row, Inhabited
+
+/-- Number of unread notifications for `actorId`, over the same issues `listNotifications` would
+    show them. -/
+def unreadNotificationCount (db : Conn) (actorId : ActorId) (actorGroups : Option (Array GroupId)) :
+    IO Nat := do
+  let stmt ← SQLite.prepare db (
+    "SELECT COUNT(*) FROM notifications n
+     WHERE n.actor_id = ?1 AND n.read = 0
+       AND (" ++ visibilitySql actorGroups "n.issue_id" ++ ")")
+  SQLite.NullableQueryParam.bind stmt 1 (some actorId.val)
+  let rows ← (stmt.resultsAs CountRow).toArray
+  pure ((rows[0]?.map (·.n.toNatClampNeg)).getD 0)
 
 /-- Mark one notification read, only if it belongs to `actorId`. Returns whether it existed.
     Does *not* mark it done — reading and resolving are independent. -/

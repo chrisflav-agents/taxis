@@ -1,6 +1,7 @@
 import Taxis.Db.Connection
 import Taxis.Db.Events
 import Taxis.Db.Notifications
+import Taxis.Db.Visibility
 import Taxis.Domain.Input
 import Std.Data.HashMap.Basic
 import Std.Data.HashSet.Basic
@@ -241,30 +242,43 @@ def getIssue (db : Conn) (id : IssueId) : IO (Option Issue) := do
   | none => pure none
   | some r => some <$> r.toIssue db
 
-/-- List issues matching optional filters, most-recently-updated first.
+/-- List the issues a reader with `actorGroups` may see (see `Db.Visibility`) matching optional
+    filters, most-recently-updated first.
     Text search (`q`) matches title or description via `LIKE`; `labelId` filters to issues
     carrying that label; `parent` filters to the direct children of one issue. `limit`/`offset`
-    page the result (a `none` limit returns everything).
+    page the result (a `none` limit returns everything). Visibility is applied in SQL, before the
+    limit, so a page is short only at the end of the result.
 
     Relations are loaded in bulk (see `loadRelationIndex`), so the cost is a fixed number of
     queries rather than one per returned issue per relation. -/
-def listIssues (db : Conn) (state : Option IssueState) (labelId : Option LabelId)
-    (q : Option String) (assignee : Option ActorId) (parent : Option IssueId := none)
-    (limit : Option Nat := none) (offset : Nat := 0) : IO (Array Issue) := do
+def listIssues (db : Conn) (actorGroups : Option (Array GroupId)) (state : Option IssueState)
+    (labelId : Option LabelId) (q : Option String) (assignee : Option ActorId)
+    (parent : Option IssueId := none) (limit : Option Nat := none) (offset : Nat := 0) :
+    IO (Array Issue) := do
   let stateStr := state.map (·.toString)
   let qlike := q.map (fun s => "%" ++ s ++ "%")
   -- SQLite treats a negative LIMIT as "no limit".
   let lim : Int64 := match limit with | some n => Int64.ofNat n | none => -1
   let off : Int64 := Int64.ofNat offset
-  let rows ← (← db query!"
-    SELECT id, title, description, goal, state, locked, parent_id, creator_id, deadline, created_at, updated_at FROM issues
-    WHERE ({stateStr} IS NULL OR state = {stateStr})
-      AND ({labelId} IS NULL OR id IN (SELECT issue_id FROM issue_labels WHERE label_id = {labelId}))
-      AND ({qlike} IS NULL OR title LIKE {qlike} OR description LIKE {qlike})
-      AND ({assignee} IS NULL OR id IN (SELECT issue_id FROM issue_assignees WHERE actor_id = {assignee}))
-      AND ({parent} IS NULL OR parent_id = {parent})
-    ORDER BY updated_at DESC, id DESC
-    LIMIT {lim} OFFSET {off}" as IssueRow).toArray
+  let stmt ← SQLite.prepare db (
+    "SELECT i.id, i.title, i.description, i.goal, i.state, i.locked, i.parent_id, i.creator_id,
+       i.deadline, i.created_at, i.updated_at FROM issues i
+     WHERE (" ++ visibilitySql actorGroups ++ ")
+       AND (?1 IS NULL OR i.state = ?1)
+       AND (?2 IS NULL OR i.id IN (SELECT issue_id FROM issue_labels WHERE label_id = ?2))
+       AND (?3 IS NULL OR i.title LIKE ?3 OR i.description LIKE ?3)
+       AND (?4 IS NULL OR i.id IN (SELECT issue_id FROM issue_assignees WHERE actor_id = ?4))
+       AND (?5 IS NULL OR i.parent_id = ?5)
+     ORDER BY i.updated_at DESC, i.id DESC
+     LIMIT ?6 OFFSET ?7")
+  SQLite.NullableQueryParam.bind stmt 1 stateStr
+  SQLite.NullableQueryParam.bind stmt 2 (labelId.map (·.val))
+  SQLite.NullableQueryParam.bind stmt 3 qlike
+  SQLite.NullableQueryParam.bind stmt 4 (assignee.map (·.val))
+  SQLite.NullableQueryParam.bind stmt 5 (parent.map (·.val))
+  SQLite.NullableQueryParam.bind stmt 6 (some lim)
+  SQLite.NullableQueryParam.bind stmt 7 (some off)
+  let rows ← (stmt.resultsAs IssueRow).toArray
   let idx ← loadRelationIndex db (rows.map (·.id.val))
   pure (rows.map (·.toIssueWith idx))
 
@@ -281,9 +295,9 @@ client keeps asking until it has what it needs.
 the last page of a long list costs the most; a cursor over `(updated_at, id)` seeks straight into
 `idx_issues_updated` and every page costs the same.
 
-*It filters visibility in SQL.* `listIssues` returns rows and the handler drops the ones the actor
-may not see, which is correct but cannot be paged: `LIMIT 200` would yield fewer than 200 visible
-rows and no way to tell whether the shortfall means "end of list" or "some were hidden". -/
+*It filters visibility in SQL* (`Db.Visibility`), before the limit. Dropping hidden rows from a
+page after reading it cannot be paged: `LIMIT 200` would yield fewer than 200 visible rows and no
+way to tell whether the shortfall means "end of list" or "some were hidden". -/
 
 /-- Where a page left off. Opaque to the client, which only echoes it back.
 
@@ -333,8 +347,9 @@ structure IssueListRow where
   dependencies : Array IssueId
   artifactCount : Nat
   checkCount : Nat
-  /-- How many issues are filed under this one — what the tree view needs to know whether a node
-      unfolds, without reading the level below it. -/
+  /-- How many issues the reader may see filed under this one — what the tree view needs to know
+      whether a node unfolds, without reading the level below it. The row itself is visible, so a
+      child's own visibility rows are all that decide whether it is. -/
   childCount : Nat
 deriving Inhabited, ToJson
 
@@ -378,21 +393,6 @@ structure IssuePage where
   /-- The same count broken down by state, which is what lets a caller show how much of a set is
       finished without holding all of it. Free: it comes from the same pass the total does. -/
   stateCounts : Option StateCounts
-
-/-- The SQL predicate restricting a read to what `actor` may see, and the group ids it needs.
-
-    Expressed over the issue's own visibility rows rather than handed a list of visible ids: the
-    set of issues an actor may see is most of the tracker, and naming them all would put the thing
-    being avoided — a query proportional to the whole table — back into every page. -/
-private def visibilitySql (actorGroups : Option (Array GroupId)) : String :=
-  let unrestricted := "NOT EXISTS (SELECT 1 FROM issue_visibility v WHERE v.issue_id = i.id)"
-  match actorGroups with
-  | none => unrestricted
-  | some gs =>
-    if gs.isEmpty then unrestricted
-    else
-      let ids := idTuple (gs.map (·.val))
-      s!"({unrestricted} OR EXISTS (SELECT 1 FROM issue_visibility v WHERE v.issue_id = i.id AND v.group_id IN {ids}))"
 
 /-- How the list may be ordered. Each corresponds to an index (see `Schema.lean`), so every one of
     them seeks rather than sorts. -/
@@ -460,7 +460,8 @@ def listIssuePage (db : Conn) (state : Option IssueState) (labelId : Option Labe
     "SELECT i.id, i.title, i.state, i.locked, i.parent_id, i.deadline, i.updated_at,
        (SELECT COUNT(*) FROM artifacts a WHERE a.issue_id = i.id),
        (SELECT COUNT(*) FROM checks c WHERE c.issue_id = i.id),
-       (SELECT COUNT(*) FROM issues ch WHERE ch.parent_id = i.id)
+       (SELECT COUNT(*) FROM issues ch WHERE ch.parent_id = i.id AND (" ++
+         ownVisibilitySql actorGroups "ch.id" ++ "))
      FROM issues i " ++ whereSql ++ cursorSql ++
     s!" ORDER BY {orderSql sort} LIMIT {Int64.ofNat limit}" ++ offsetSql)
   bindFilters stmt
@@ -563,20 +564,22 @@ def listIssueIndex (db : Conn) (actorGroups : Option (Array GroupId))
     One statement rather than one query per step, and one response rather than the naming index of
     the whole tracker, which is how the client used to answer this.
 
-    The recursion carries the visibility predicate, so it stops at the first ancestor the reader
-    may not see — the same trail the client drew when a parent was missing from its index, and for
-    the same reason: a breadcrumb that names an issue you cannot open is worse than a short one.
+    Empty unless the reader may see `id` itself. Visibility is inherited (`Db.Visibility`), so an
+    issue the reader may see has only ancestors the reader may see, and the trail never names an
+    issue they cannot open; an issue they may not see gets no trail at all, rather than one naming
+    the visible part of its chain.
     The depth bound is a guard against a cycle in the parent chain, which nothing should be able to
     create (`createIssue`/`updateIssue` check) but which a chain-walking query must not hang on. -/
 def issueAncestors (db : Conn) (id : IssueId) (actorGroups : Option (Array GroupId)) :
     IO (Array IssueIndexEntry) := do
   let rows ← queryAll db IndexRow
     ("WITH RECURSIVE chain(id, title, parent_id, depth) AS (
-        SELECT i.id, i.title, i.parent_id, 0 FROM issues i WHERE i.id = " ++ toString id.val ++ "
+        SELECT i.id, i.title, i.parent_id, 0 FROM issues i
+         WHERE i.id = " ++ toString id.val ++ " AND (" ++ visibilitySql actorGroups ++ ")
         UNION ALL
         SELECT i.id, i.title, i.parent_id, c.depth + 1
           FROM issues i JOIN chain c ON i.id = c.parent_id
-         WHERE c.depth < 64 AND (" ++ visibilitySql actorGroups ++ ")
+         WHERE c.depth < 64
       )
       SELECT id, title, parent_id FROM chain WHERE depth > 0 ORDER BY depth DESC")
   pure (rows.map IndexRow.toEntry)

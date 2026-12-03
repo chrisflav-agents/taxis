@@ -43,8 +43,9 @@ def ownRepo? (db : Db.Conn) (id : IssueId) : IO (Option RepoRef) := do
     repository without having to repeat the attachment on every child.
 
     `actorGroups` is the reader's, and is the same visibility rule the breadcrumb trail uses:
-    `issueAncestors` stops at the first ancestor the reader may not see, so a repository is never
-    inherited through an issue whose existence is hidden from them. -/
+    `issueAncestors` names no chain at all for an issue the reader may not see, and visibility is
+    inherited, so a repository is never inherited through an issue whose existence is hidden from
+    them. -/
 def issueRepo? (db : Db.Conn) (id : IssueId) (actorGroups : Option (Array GroupId)) :
     IO (Option RepoRef) := do
   if let some ref ← ownRepo? db id then return some ref

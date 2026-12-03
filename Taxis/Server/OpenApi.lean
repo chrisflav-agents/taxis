@@ -232,7 +232,7 @@ private def paths : Json := obj [
     ("patch", operation "Issues" "Update an issue (rejected on locked fields)" [idParam] (some (jsonBody (ref "IssueUpdate")))
       [("200", jsonResp "Issue" (ref "Issue")), ("422", jsonResp "Validation error" (ref "Error"))]),
     ("delete", operation "Issues" "Delete an issue" [idParam] none [("200", jsonResp "Deleted" (ref "Deleted"))])]),
-  ("/issues/{id}/ancestors", obj [("get", operation "Issues" "The containment path above an issue, root first, excluding the issue itself"
+  ("/issues/{id}/ancestors", obj [("get", operation "Issues" "The containment path above an issue, root first, excluding the issue itself. Empty for an issue the reader may not see; visibility is inherited down the containment tree, so the path of a visible issue is visible in full"
     [idParam] none [("200", jsonResp "Ancestors" (arrayOf (ref "IssueIndexEntry")))])]),
   ("/issues/{id}/events", obj [("get", operation "Issues" "The recorded history (audit trail) of an issue"
     [idParam] none [("200", jsonResp "Events" (arrayOf (ref "Event")))])]),
