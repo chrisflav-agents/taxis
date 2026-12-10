@@ -376,6 +376,93 @@ private def inheritedVisibilityChecks : IO (List (String × Bool)) := do
     ("a member can edit it", ← send m .patch (issue grandchild) (Json.mkObj [("title", "secret gc")]).compress)]
   pure out
 
+/-- Who sees what of an actor record: `/actors`, `/actors/{id}`, an issue's `assignedActors` and the
+    MCP `taxis_list_actors` tool, for an anonymous reader, a signed-in non-admin, the actor
+    themself and an administrator — on a public instance and in private mode. -/
+private def actorPrivacyChecks : IO (List (String × Bool)) := do
+  let path : System.FilePath := "/tmp/issues-actor-privacy-test.sqlite"
+  for suffix in ["", "-wal", "-shm"] do
+    try IO.FS.removeFile (path.toString ++ suffix) catch _ => pure ()
+  let ctx ← AppContext.create { dbPath := path }
+  let (alice, bob, admin, issue) ← ctx.withDb fun db => do
+    let staff ← createGroup db { name := "staff" }
+    let alice ← createActor db { email := "alice@x.io", displayName := "Alice", groups := #[staff.id],
+                                 googleSub := some "g-alice", githubId := some "gh-alice" }
+    let bob ← createActor db { email := "bob@x.io", displayName := "Bob",
+                               googleSub := some "g-bob" }
+    let admin ← createActor db { email := "root@x.io", displayName := "Root", admin := true }
+    let issue ← createIssue db { title := "assigned", assignees := #[alice.id] }
+    let _ ← createComment db issue.id (some alice.id) { body := "hello" }
+    pure (alice, bob, admin, issue)
+  let run (ctx : AppContext) (actor : Option Actor) (segments : List String)
+      (method : Std.Http.Method := .get) (body := "") : IO (Except ApiError Json) := do
+    let req : Req := { method, segments, query := fun _ => none, body, actor }
+    match ← (dispatch ctx req).run with
+    | .ok r => pure (.ok r.body)
+    | .error e => pure (.error e)
+  let text (r : Except ApiError Json) : String :=
+    match r with | .ok j => j.compress | .error _ => ""
+  let has (r : Except ApiError Json) (needle : String) : Bool :=
+    ((text r).splitOn needle).length > 1
+  let leaksNothing (r : Except ApiError Json) : Bool :=
+    !(has r "@x.io") && !(has r "g-alice") && !(has r "gh-alice") && !(has r "g-bob")
+      && !(has r "\"groups\"") && !(has r "\"admin\"")
+  let actorsList := ["actors"]
+  let aliceRoute := ["actors", toString alice.id.val]
+  let issueRoute := ["issues", toString issue.id.val]
+  let mcpBody := "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\
+    \"params\":{\"name\":\"taxis_list_actors\",\"arguments\":{}}}"
+  let mut out : List (String × Bool) := []
+  -- Anonymous readers on a public instance: names, never emails, provider ids or groups.
+  let anonList ← run ctx none actorsList
+  let anonOne ← run ctx none aliceRoute
+  let anonIssue ← run ctx none issueRoute
+  let anonMcp ← run ctx none ["mcp"] .post mcpBody
+  out := out ++ [
+    ("anonymous /actors answers", anonList matches .ok _),
+    ("anonymous /actors still names actors", has anonList "\"Alice\"" && has anonList "\"Bob\""),
+    ("anonymous /actors has no emails, provider ids or groups", leaksNothing anonList),
+    ("anonymous /actors/{id} has no email or provider ids",
+      has anonOne "\"Alice\"" && leaksNothing anonOne),
+    ("anonymous issue detail names the assignee", has anonIssue "\"Alice\""),
+    ("anonymous issue detail contains no email or provider id", leaksNothing anonIssue),
+    ("anonymous MCP taxis_list_actors has no emails",
+      has anonMcp "Alice" && !(has anonMcp "@x.io") && !(has anonMcp "g-alice"))]
+  -- A signed-in non-admin: emails yes, other actors' provider ids no, their own yes.
+  let bobList ← run ctx (some bob) actorsList
+  let bobOnAlice ← run ctx (some bob) aliceRoute
+  let bobIssue ← run ctx (some bob) issueRoute
+  let aliceSelf ← run ctx (some alice) aliceRoute
+  let bobMcp ← run ctx (some bob) ["mcp"] .post mcpBody
+  out := out ++ [
+    ("non-admin sees emails", has bobList "alice@x.io" && has bobList "root@x.io"),
+    ("non-admin sees no other actor's provider ids",
+      !(has bobList "g-alice") && !(has bobList "gh-alice") && !(has bobOnAlice "g-alice")
+        && !(has bobIssue "g-alice")),
+    ("non-admin sees their own provider id", has bobList "g-bob"),
+    ("an actor sees their own provider ids", has aliceSelf "g-alice" && has aliceSelf "gh-alice"),
+    ("non-admin MCP taxis_list_actors has emails but no other provider ids",
+      has bobMcp "alice@x.io" && !(has bobMcp "g-alice"))]
+  -- An administrator sees everything.
+  let adminList ← run ctx (some admin) actorsList
+  let adminIssue ← run ctx (some admin) issueRoute
+  out := out ++ [
+    ("admin sees every email and provider id",
+      has adminList "alice@x.io" && has adminList "g-alice" && has adminList "gh-alice"
+        && has adminList "g-bob"),
+    ("admin sees the assignee's provider ids in the issue detail", has adminIssue "gh-alice")]
+  -- Private mode: unchanged — no session, no answer; a signed-in reader gets what they did before.
+  let priv := { ctx with config := { ctx.config with privateMode := true } }
+  let isUnauthorized (r : Except ApiError Json) : Bool :=
+    match r with | .error (.unauthorized _) => true | _ => false
+  out := out ++ [
+    ("private: anonymous /actors is 401", isUnauthorized (← run priv none actorsList)),
+    ("private: anonymous /actors/{id} is 401", isUnauthorized (← run priv none aliceRoute)),
+    ("private: anonymous issue detail is 401", isUnauthorized (← run priv none issueRoute)),
+    ("private: signed-in reader sees emails", has (← run priv (some bob) actorsList) "alice@x.io"),
+    ("private: admin sees provider ids", has (← run priv (some admin) actorsList) "gh-alice")]
+  pure out
+
 set_option maxRecDepth 4000 in
 def main : IO Unit := do
   let failures ← IO.mkRef 0
@@ -1047,6 +1134,9 @@ def main : IO Unit := do
 
   IO.println "Inherited visibility"
   for (name, ok) in ← inheritedVisibilityChecks do check name ok
+
+  IO.println "Actor privacy"
+  for (name, ok) in ← actorPrivacyChecks do check name ok
 
   IO.println "Timestamp formatting"
   let iso (s : Int64) : String := Client.epochToIso8601Pure ⟨s⟩

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { LockIcon, LockedMark } from "./Icon";
-import type { Actor, Group, Issue, Label } from "../types";
+import type { Actor, Group, Issue, Label, PublicActor } from "../types";
 import { api, paths } from "../api";
 import { EMPTY, REFERENCE_MAX_AGE, useResource } from "../cache";
 import { isOpHeld, isQueuedLocally } from "../offline";
@@ -45,7 +45,7 @@ export function IssueForm({
   const [deadline, setDeadline] = useState("");
   const [locked, setLocked] = useState(false);
   const allLabels = useResource<Label[]>(paths.labels, api.listLabels, REFERENCE_MAX_AGE).data ?? EMPTY;
-  const allActors = useResource<Actor[]>(paths.actors, api.listActors, REFERENCE_MAX_AGE).data ?? EMPTY;
+  const allActors = useResource<PublicActor[]>(paths.actors, api.listActors, REFERENCE_MAX_AGE).data ?? EMPTY;
   const allGroups = useResource<Group[]>(paths.groups, api.listGroups, REFERENCE_MAX_AGE).data ?? EMPTY;
   const [error, setError] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(!editing);

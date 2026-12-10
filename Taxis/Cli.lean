@@ -255,7 +255,8 @@ def renderDetail (ctx : Ctx) (labels : Array Label) (d : IssueDetail) : CliM Str
     s!"parent:       {(i.parent.map (s!"#{·}")).getD "-"}",
     s!"target:       {(target.map (·.render)).getD "-"}{if (targetOf i.description).isNone && target.isSome then " (project default)" else ""}",
     s!"labels:       {orDash (d.issueLabels.map (·.name))}",
-    s!"assignees:    {orDash (d.assignedActors.map fun a => s!"{a.displayName} <{a.email}>")}",
+    s!"assignees:    {orDash (d.assignedActors.map fun a =>
+      if a.email.isEmpty then a.displayName else s!"{a.displayName} <{a.email}>")}",
     s!"dependencies: {orDash (i.dependencies.map (s!"#{·}"))}",
     s!"visibility:   {if i.visibility.isEmpty then "everyone" else orDash (groupNames groups i.visibility)}",
     s!"created:      {fmtTime i.createdAt}{(i.creatorName.map (s!" by {·}")).getD ""}",
@@ -696,7 +697,9 @@ def actorList (ctx : Ctx) (p : Parsed) : CliM Unit := do
   if ctx.json then outJson (toJson as)
   else if as.isEmpty then out "The tracker knows no actors."
   else for a in as do
-    out s!"{a.email}  ({a.displayName}){if a.bot then "  [bot]" else ""}{if a.admin then "  [admin]" else ""}"
+    -- Emails are withheld from anonymous readers; show the id in their place.
+    let who := if a.email.isEmpty then s!"#{a.id.val}" else a.email
+    out s!"{who}  ({a.displayName}){if a.bot then "  [bot]" else ""}{if a.admin then "  [admin]" else ""}"
 
 def groupList (ctx : Ctx) (p : Parsed) : CliM Unit := do
   unless p.positional.isEmpty do usageError "group list takes no arguments"

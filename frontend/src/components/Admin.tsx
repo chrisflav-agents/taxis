@@ -28,8 +28,11 @@ export function Admin() {
   );
 }
 
+/** `/actors` returns full records to an administrator, the only reader of this page. */
+const listFullActors = api.listActors as () => Promise<Actor[]>;
+
 function ActorsPanel({ groups }: { groups: Group[] }) {
-  const actorsRes = useResource<Actor[]>(paths.actors, api.listActors, REFERENCE_MAX_AGE);
+  const actorsRes = useResource<Actor[]>(paths.actors, listFullActors, REFERENCE_MAX_AGE);
   const actors = actorsRes.data ?? EMPTY;
   const err = actorsRes.error;
   const load = actorsRes.reload;

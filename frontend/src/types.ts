@@ -15,6 +15,8 @@ export interface Label {
   color: string;
 }
 
+/** An actor's full record: what `/me` and the sign-in responses return about the reader, and what
+ *  an administrator gets from `/actors`. */
 export interface Actor {
   id: number;
   email: string;
@@ -24,6 +26,20 @@ export interface Actor {
   githubId: string | null;
   admin: boolean;
   bot: boolean;
+}
+
+/** Another actor as the reader may see them (`/actors`, an issue's `assignedActors`). Anonymous
+ *  readers get only `id`, `displayName` and `bot`; signed-in readers also `email`, `groups` and
+ *  `admin`; the provider ids only an administrator, or the actor themself. */
+export interface PublicActor {
+  id: number;
+  displayName: string;
+  bot: boolean;
+  email?: string;
+  groups?: number[];
+  admin?: boolean;
+  googleSub?: string | null;
+  githubId?: string | null;
 }
 
 export interface Artifact {
@@ -208,7 +224,7 @@ export interface SiblingNav {
 
 export interface IssueDetail {
   issue: Issue;
-  assignedActors: Actor[];
+  assignedActors: PublicActor[];
   issueLabels: Label[];
   attachedArtifacts: Artifact[];
   attachedChecks: Check[];

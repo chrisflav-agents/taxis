@@ -1,5 +1,5 @@
 import { memo, useMemo } from "react";
-import type { Actor, Label } from "../types";
+import type { Label, PublicActor } from "../types";
 import type { IssueFilterState } from "../filters";
 import { STATES } from "../api";
 import { MultiSelect } from "./MultiSelect";
@@ -19,7 +19,7 @@ export const Filters = memo(function Filters({
   value: IssueFilterState;
   onChange: (next: IssueFilterState) => void;
   labels: Label[];
-  actors: Actor[];
+  actors: PublicActor[];
 }) {
   const set = (patch: Partial<IssueFilterState>) => onChange({ ...value, ...patch });
   const labelOpts = useMemo(() => labels.map((l) => ({ value: l.id, label: l.name })), [labels]);

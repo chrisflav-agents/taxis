@@ -1,6 +1,6 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type {
-  Actor, Artifact, Check, Comment, Event, Group, Issue, IssueDetail as Detail,
+  Actor, Artifact, PublicActor, Check, Comment, Event, Group, Issue, IssueDetail as Detail,
   IssueListRow, IssuePage, IssueState, Label, Plugins, ReviewState,
 } from "../types";
 import { api, childrenQuery, issuePagePath, paths } from "../api";
@@ -88,7 +88,7 @@ export function IssueDetail({ id, me }: { id: number; me: Actor | null }) {
   // asks for that issue by number — so what used to be 140 KB of every issue's name, on the
   // critical path of every issue page, is now nothing at all.
   const allLabels = useResource<Label[]>(paths.labels, api.listLabels, REFERENCE_MAX_AGE).data ?? EMPTY;
-  const allActors = useResource<Actor[]>(paths.actors, api.listActors, REFERENCE_MAX_AGE).data ?? EMPTY;
+  const allActors = useResource<PublicActor[]>(paths.actors, api.listActors, REFERENCE_MAX_AGE).data ?? EMPTY;
   // Plugin kinds describe the attachment dialogues and groups describe the visibility editor:
   // neither is on the page until somebody opens one, so neither is read until then. The exception
   // is an issue that is actually restricted, whose rail names the groups it is restricted to.
@@ -224,7 +224,7 @@ export function IssueDetail({ id, me }: { id: number; me: Actor | null }) {
     ? issue.labels.map((l) => labelById.get(l)).filter((l): l is Label => l != null)
     : detail.issueLabels;
   const shownAssignees = pendingFields.has("assignees")
-    ? issue.assignees.map(actorOf).filter((a): a is Actor => a != null)
+    ? issue.assignees.map(actorOf).filter((a): a is PublicActor => a != null)
     : detail.assignedActors;
 
   const canEdit = !!me;
@@ -1285,7 +1285,7 @@ function HistoryDiff({ from, to }: { from: string; to: string }) {
 }
 
 interface EventCtx {
-  actorOf: (id: number) => Actor | undefined;
+  actorOf: (id: number) => PublicActor | undefined;
   labelName: (id: number) => string;
   groupName: (id: number) => string;
 }
@@ -1378,7 +1378,7 @@ function Timeline({
 }: {
   detail: Detail;
   me: Actor | null;
-  actorOf: (id: number) => Actor | undefined;
+  actorOf: (id: number) => PublicActor | undefined;
   labelName: (id: number) => string;
   groupName: (id: number) => string;
   /** Comments written on this issue that are still on the offline queue. */

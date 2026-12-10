@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { Actor, FileStore, PluginKind } from "../types";
+import type { FileStore, PluginKind, PublicActor } from "../types";
 import { api } from "../api";
 import { Modal } from "./Modal";
 import { AutoTextarea } from "./AutoTextarea";
@@ -300,7 +300,7 @@ export function RequestReviewModal({
   issueId, actors, onClose, onDone,
 }: {
   issueId: number;
-  actors: Actor[];
+  actors: PublicActor[];
   onClose: () => void;
   onDone: () => void;
 }) {

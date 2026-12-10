@@ -80,7 +80,7 @@ def mcpTools : Array Json := #[
   tool "taxis_list_comments" "List the comments on an issue." [idProp] ["id"],
   tool "taxis_issue_events" "List the activity/history events recorded for an issue." [idProp] ["id"],
   tool "taxis_list_labels" "List all labels (id, name, color, description). Use to map label names to ids." [],
-  tool "taxis_list_actors" "List all actors (people and bots). Use to map actor names/emails to ids." [],
+  tool "taxis_list_actors" "List all actors (people and bots). Use to map actor names/emails to ids. Emails are included only when authenticated." [],
   tool "taxis_whoami" "Return the actor the current bearer token authenticates as (GET /me)." []
 ]
 
