@@ -54,6 +54,15 @@ private def schemas : Json := obj [
   ("Actor", schemaObj [("id", typ "integer"), ("email", typ "string"), ("displayName", typ "string"),
     ("groups", arrayOf (typ "integer")), ("googleSub", nullable "string"), ("githubId", nullable "string"),
     ("admin", typ "boolean"), ("bot", typ "boolean")]),
+  -- What `/actors`, `/actors/{id}` and an issue's `assignedActors` return: reduced by reader.
+  ("PublicActor", obj [("type", str "object"),
+    ("description", str ("An actor as the reader may see it. Anonymous readers get only id, displayName \
+      and bot. Signed-in readers also get email, groups and admin. googleSub and githubId are \
+      included only for administrators and for the actor themself.")),
+    ("properties", obj [("id", typ "integer"), ("displayName", typ "string"), ("bot", typ "boolean"),
+      ("email", typ "string"), ("groups", arrayOf (typ "integer")), ("admin", typ "boolean"),
+      ("googleSub", nullable "string"), ("githubId", nullable "string")]),
+    ("required", arr ([str "id", str "displayName", str "bot"]))]),
   ("ActorInput", schemaObj [("email", typ "string"), ("displayName", typ "string"),
     ("groups", arrayOf (typ "integer")), ("googleSub", typ "string"), ("githubId", typ "string"),
     ("admin", typ "boolean"), ("bot", typ "boolean")] ["email", "displayName"]),
@@ -111,7 +120,7 @@ private def schemas : Json := obj [
   ("IssueRepo", schemaObj [("issue", typ "integer"), ("repo", nullableRef "RepoRef")]),
   ("SiblingNav", schemaObj [("position", typ "integer"), ("count", typ "integer"),
     ("prev", nullable "object"), ("next", nullable "object")]),
-  ("IssueDetail", schemaObj [("issue", ref "Issue"), ("assignedActors", arrayOf (ref "Actor")),
+  ("IssueDetail", schemaObj [("issue", ref "Issue"), ("assignedActors", arrayOf (ref "PublicActor")),
     ("issueLabels", arrayOf (ref "Label")), ("attachedArtifacts", arrayOf (ref "Artifact")),
     ("attachedChecks", arrayOf (ref "Check")), ("comments", arrayOf (ref "Comment")),
     ("events", arrayOf (ref "Event")), ("ancestors", arrayOf (ref "IssueIndexEntry")),
@@ -183,11 +192,11 @@ private def paths : Json := obj [
     [("200", jsonResp "Session" (schemaObj [("token", typ "string"), ("actor", ref "Actor")]))])]),
 
   ("/actors", obj [
-    ("get", operation "Actors" "List actors" [] none [("200", jsonResp "Actors" (arrayOf (ref "Actor")))]),
+    ("get", operation "Actors" "List actors" [] none [("200", jsonResp "Actors" (arrayOf (ref "PublicActor")))]),
     ("post", operation "Actors" "Create an actor" [] (some (jsonBody (ref "ActorInput")))
       [("201", jsonResp "Created" (ref "Actor"))])]),
   ("/actors/{id}", obj [
-    ("get", operation "Actors" "Fetch an actor" [idParam] none [("200", jsonResp "Actor" (ref "Actor")), ("404", emptyResp "Not found")]),
+    ("get", operation "Actors" "Fetch an actor" [idParam] none [("200", jsonResp "Actor" (ref "PublicActor")), ("404", emptyResp "Not found")]),
     ("patch", operation "Actors" "Update an actor" [idParam] (some (jsonBody (ref "ActorUpdate"))) [("200", jsonResp "Actor" (ref "Actor"))]),
     ("delete", operation "Actors" "Delete an actor" [idParam] none [("200", jsonResp "Deleted" (ref "Deleted"))])]),
 

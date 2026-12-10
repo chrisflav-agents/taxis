@@ -15,6 +15,7 @@ import type {
   IssueRepo,
   IssueState,
   Label,
+  PublicActor,
   Notification,
   Plugins,
   RepoGraphData,
@@ -326,7 +327,7 @@ export const api = {
   createActorToken: (actorId: number, name: string) =>
     req<ApiTokenCreated>(`/actors/${actorId}/tokens`, { method: "POST", body: JSON.stringify({ name }) }),
 
-  listActors: () => req<Actor[]>(paths.actors),
+  listActors: () => req<PublicActor[]>(paths.actors),
   createActor: (body: Record<string, unknown>) =>
     req<Actor>("/actors", { method: "POST", body: JSON.stringify(body) }).then(refreshed("/actors")),
   updateActor: (id: number, body: Record<string, unknown>) =>

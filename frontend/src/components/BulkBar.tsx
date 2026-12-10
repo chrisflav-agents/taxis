@@ -1,5 +1,5 @@
 import { useCallback, useState } from "react";
-import type { Actor, IssueListRow, Label } from "../types";
+import type { IssueListRow, Label, PublicActor } from "../types";
 import { api } from "../api";
 import { isQueuedLocally } from "../offline";
 import { MultiSelect } from "./MultiSelect";
@@ -16,7 +16,7 @@ export function BulkBar({
   /** The rows currently listed — the source of each selected issue's existing labels/assignees. */
   issues: IssueListRow[];
   labels: Label[];
-  actors: Actor[];
+  actors: PublicActor[];
   onClear: () => void;
   onApplied: () => void;
 }) {

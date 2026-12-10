@@ -2,7 +2,7 @@ import {
   Suspense, lazy, memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState,
 } from "react";
 import { LockedMark } from "./Icon";
-import type { Actor, IssueListRow, Label } from "../types";
+import type { Actor, IssueListRow, Label, PublicActor } from "../types";
 import { api, paths, type IssuePageQuery } from "../api";
 import { EMPTY, REFERENCE_MAX_AGE, useResource } from "../cache";
 import {
@@ -137,7 +137,7 @@ const IssueRowView = memo(function IssueRowView({
   selected: boolean;
   onToggleSelected: (id: number) => void;
   labelById: Map<number, Label>;
-  actorById: Map<number, Actor>;
+  actorById: Map<number, PublicActor>;
   overdue: boolean;
 }) {
   return (
@@ -229,7 +229,7 @@ export function IssueList({ me }: { me: Actor | null }) {
   // landed, so a large tracker paints as promptly as a small one.
   const feed = useIssueFeed(query, filters.q, effectiveView === "list");
   const labelsRes = useResource<Label[]>(paths.labels, api.listLabels, REFERENCE_MAX_AGE);
-  const actorsRes = useResource<Actor[]>(paths.actors, api.listActors, REFERENCE_MAX_AGE);
+  const actorsRes = useResource<PublicActor[]>(paths.actors, api.listActors, REFERENCE_MAX_AGE);
 
   const issues = feed.rows;
   const labels = labelsRes.data ?? EMPTY;

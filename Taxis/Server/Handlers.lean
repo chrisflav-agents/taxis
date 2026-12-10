@@ -30,16 +30,17 @@ namespace Taxis.Server
 
 /-! ## Actors -/
 
-def listActorsH (ctx : AppContext) : ApiM ApiResponse := do
-  ok (toJson (← ctx.readM Db.listActors))
+/-- Every actor, each reduced to what `reader` may see of it (`Actor.viewFor`). -/
+def listActorsH (ctx : AppContext) (reader : Option Actor) : ApiM ApiResponse := do
+  ok (Json.arr ((← ctx.readM Db.listActors).map (Actor.viewFor reader)))
 
 def createActorH (ctx : AppContext) (req : Req) : ApiM ApiResponse := do
   let input ← parseBody ActorInput req.body
   created (toJson (← ctx.dbM (Db.createActor · input)))
 
-def getActorH (ctx : AppContext) (id : Int64) : ApiM ApiResponse := do
+def getActorH (ctx : AppContext) (id : Int64) (reader : Option Actor) : ApiM ApiResponse := do
   match ← ctx.readM (Db.getActor · ⟨id⟩) with
-  | some a => ok (toJson a)
+  | some a => ok (Actor.viewFor reader a)
   | none => fail (.notFound s!"actor {id} not found")
 
 def updateActorH (ctx : AppContext) (id : Int64) (req : Req) : ApiM ApiResponse := do
@@ -349,7 +350,9 @@ private def loadDetail (db : Db.Conn) (id : IssueId) (actor : Option Actor) : IO
 
 def getIssueH (ctx : AppContext) (id : Int64) (actor : Option Actor) : ApiM ApiResponse := do
   match ← ctx.readM (loadDetail · ⟨id⟩ actor) with
-  | some d => ok (toJson d)
+  -- The embedded assignees are reduced like `/actors` is: an anonymous reader gets names, not emails.
+  | some d => ok ((toJson d).setObjVal! "assignedActors"
+      (Json.arr (d.assignedActors.map (Actor.viewFor actor))))
   | none => fail (.notFound s!"issue {id} not found")
 
 /-- The containment path above an issue, root first, excluding the issue itself.
@@ -1020,7 +1023,7 @@ def mcpCallTool (ctx : AppContext) (req : Req) (name : String) (args : Json) : A
     | some id => mcpRunTool (listEventsH ctx id req.actor)
     | none => pure ("missing or invalid 'id'", true)
   | "taxis_list_labels" => mcpRunTool (listLabelsH ctx)
-  | "taxis_list_actors" => mcpRunTool (listActorsH ctx)
+  | "taxis_list_actors" => mcpRunTool (listActorsH ctx req.actor)
   | "taxis_whoami" => mcpRunTool (meH (mcpSubReq req))
   | _ => pure (s!"unknown tool: {name}", true)
 
@@ -1134,9 +1137,9 @@ def dispatch (ctx : AppContext) (req : Req) : ApiM ApiResponse := do
 
   | .post, ["mcp"] => mcpHandler ctx req
 
-  | .get, ["actors"] => listActorsH ctx
+  | .get, ["actors"] => listActorsH ctx req.actor
   | .post, ["actors"] => createActorH ctx req
-  | .get, ["actors", id] => getActorH ctx (← Req.parseId id)
+  | .get, ["actors", id] => getActorH ctx (← Req.parseId id) req.actor
   | .patch, ["actors", id] => updateActorH ctx (← Req.parseId id) req
   | .delete, ["actors", id] => deleteActorH ctx (← Req.parseId id)
 

@@ -200,6 +200,14 @@ When neither Google nor GitHub OAuth is configured the API is open (single-user/
 either is, write operations require an authenticated session, and managing actors, groups, and
 labels (plus running imports) additionally requires an **admin** actor.
 
+What a reader sees of *other* actors — from `GET /api/actors`, `GET /api/actors/:id`, an issue's
+`assignedActors` and the MCP tool `taxis_list_actors` — depends on who is asking. Anonymous
+readers of a public instance get only each actor's `id`, `displayName` and `bot` flag: enough to
+name assignees and authors, never an email, a linked Google/GitHub id or group membership.
+Signed-in actors also see `email`, `groups` and `admin` (assignment pickers and `taxis actor list`
+address people by email). The linked `googleSub` and `githubId` are shown only to administrators
+and to the actor themself.
+
 ## Sign-in with Google
 
 1. In the [Google Cloud Console](https://console.cloud.google.com/) create an **OAuth 2.0 Client

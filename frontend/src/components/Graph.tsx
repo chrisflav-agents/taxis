@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { LockedMark } from "./Icon";
 import { PageHeader } from "./PageHeader";
 import { PAGE_META } from "../pages";
-import type { Actor, GraphData, GraphNode as GraphIssue, Label } from "../types";
+import type { GraphData, GraphNode as GraphIssue, Label, PublicActor } from "../types";
 import { api, paths } from "../api";
 import { EMPTY, LIST_MAX_AGE, REFERENCE_MAX_AGE, useResource } from "../cache";
 import { emptyFilters, filtersFromParams, filtersToParams, matchesFilters, type IssueFilterState } from "../filters";
@@ -68,7 +68,7 @@ export function GraphView() {
   // groups and attachment counts that no graph has ever drawn.
   const graphRes = useResource<GraphData>(paths.graph, api.graph, LIST_MAX_AGE);
   const labelsRes = useResource<Label[]>(paths.labels, api.listLabels, REFERENCE_MAX_AGE);
-  const actorsRes = useResource<Actor[]>(paths.actors, api.listActors, REFERENCE_MAX_AGE);
+  const actorsRes = useResource<PublicActor[]>(paths.actors, api.listActors, REFERENCE_MAX_AGE);
 
   const issues = graphRes.data?.nodes ?? EMPTY;
   const labels = labelsRes.data ?? EMPTY;
