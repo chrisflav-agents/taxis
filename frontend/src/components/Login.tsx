@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from "react";
-import type { Actor, Session } from "../types";
+import type { Actor, Identity, Session } from "../types";
 import { api } from "../api";
 import { ActorName } from "./ActorName";
 import { Modal } from "./Modal";
@@ -8,9 +8,32 @@ import { Modal } from "./Modal";
 // have them, the API reference, and signing out. These used to sit in the main nav next to Issues
 // and Graph, which put four destinations you visit occasionally in the same row as the three you
 // move between constantly — and made the bar change width when you signed in.
-function AccountMenu({ me, onChange }: { me: Actor; onChange: () => void }) {
+function AccountMenu({ me, auth, onChange }: { me: Actor; auth: Session | null; onChange: () => void }) {
   const [open, setOpen] = useState(false);
+  const [identities, setIdentities] = useState<Identity[]>([]);
+  const [linkError, setLinkError] = useState<string | null>(null);
   const ref = useRef<HTMLDivElement>(null);
+  const providers = auth?.oidcProviders ?? [];
+
+  // Your linked sign-ins are a way into your account, so you can see each of them, and drop one.
+  useEffect(() => {
+    if (!open || providers.length === 0) return;
+    api.listMyIdentities().then(setIdentities).catch(() => setIdentities([]));
+  }, [open, providers.length]);
+
+  // Linking is a POST from this page; the answer says where the provider's sign-in is.
+  const link = (p: (typeof providers)[number]) => {
+    setLinkError(null);
+    api.startOidcLink(p).then((r) => { window.location.href = r.url; })
+      .catch((e: unknown) => setLinkError(e instanceof Error ? e.message : String(e)));
+  };
+  const unlink = (i: Identity) => {
+    const label = providers.find((p) => p.name === i.provider)?.label ?? i.provider;
+    if (!window.confirm(`Unlink your ${label} account${i.email ? ` (${i.email})` : ""}? You will no longer be able to sign in with it.`)) return;
+    api.unlinkMyIdentity(i.issuer, i.subject)
+      .then(() => setIdentities((xs) => xs.filter((x) => x !== i)))
+      .catch((e: unknown) => setLinkError(e instanceof Error ? e.message : String(e)));
+  };
 
   useEffect(() => {
     if (!open) return;
@@ -42,6 +65,21 @@ function AccountMenu({ me, onChange }: { me: Actor; onChange: () => void }) {
             <div className="faint small">{me.email}</div>
           </div>
           <a role="menuitem" href="#/tokens" onClick={() => setOpen(false)}>API tokens</a>
+          {/* Linking another sign-in to this account: how an account that signs in with GitHub or
+              the password gains an OpenID Connect identity, and so a way in once those are gone. */}
+          {identities.map((i) => (
+            <div key={`${i.issuer} ${i.subject}`} className="account-identity small" title={`${i.issuer} — ${i.subject}`}>
+              <span className="faint">
+                Signs in with {providers.find((p) => p.name === i.provider)?.label ?? i.provider}
+                {i.email ? ` (${i.email})` : ""}
+              </span>
+              <button onClick={() => unlink(i)}>Unlink</button>
+            </div>
+          ))}
+          {providers.map((p) => (
+            <button key={p.name} role="menuitem" onClick={() => link(p)}>Link {p.label} account</button>
+          ))}
+          {linkError && <div className="error small">{linkError}</div>}
           {me.admin && <a role="menuitem" href="#/admin" onClick={() => setOpen(false)}>Admin</a>}
           <a role="menuitem" href="/docs" target="_blank" rel="noreferrer">API reference ↗</a>
           <button role="menuitem" onClick={() => { setOpen(false); api.logout().then(onChange); }}>Sign out</button>
@@ -63,16 +101,18 @@ function SignInButtons({ auth, onChange, primary }: {
   const [showPasswordForm, setShowPasswordForm] = useState(false);
   // On the full-page gate these buttons are the only thing to do, so the first one leads.
   const cls = (first: boolean) => (primary && first ? "primary" : undefined);
-  const google = !!auth?.googleEnabled;
+  const providers = auth?.oidcProviders ?? [];
   const github = !!auth?.githubEnabled;
   const password = !!auth?.centralPasswordEnabled;
 
   return (
     <>
-      {google && <a href={api.googleLoginUrl}><button className={cls(true)}>Sign in with Google</button></a>}
-      {github && <a href={api.githubLoginUrl}><button className={cls(!google)}>Sign in with GitHub</button></a>}
+      {providers.map((p, i) => (
+        <a key={p.name} href={api.oidcLoginUrl(p)}><button className={cls(i === 0)}>Sign in with {p.label}</button></a>
+      ))}
+      {github && <a href={api.githubLoginUrl}><button className={cls(providers.length === 0)}>Sign in with GitHub</button></a>}
       {password && (
-        <button className={cls(!google && !github)} onClick={() => setShowPasswordForm(true)}>
+        <button className={cls(providers.length === 0 && !github)} onClick={() => setShowPasswordForm(true)}>
           Sign in with Password
         </button>
       )}
@@ -89,7 +129,7 @@ function SignInButtons({ auth, onChange, primary }: {
 }
 
 export function LoginBar({ me, auth, onChange }: { me: Actor | null; auth: Session | null; onChange: () => void }) {
-  if (me) return <AccountMenu me={me} onChange={onChange} />;
+  if (me) return <AccountMenu me={me} auth={auth} onChange={onChange} />;
   return (
     <div className="row">
       <SignInButtons auth={auth} onChange={onChange} />

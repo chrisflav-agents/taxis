@@ -756,6 +756,9 @@ th.sortable.active { color: var(--accent); }
 .account-menu a:hover, .account-menu button:hover {
   background: var(--panel-2); color: var(--text); text-decoration: none;
 }
+.account-menu .account-identity { display: flex; align-items: center; gap: 6px; padding: 4px 10px; }
+.account-menu .account-identity > span { flex: 1 1 auto; overflow-wrap: anywhere; }
+.account-menu .account-identity > button { width: auto; flex: 0 0 auto; padding: 2px 6px; color: var(--muted); }
 
 /* Light/dark switch, sized to match the bell beside it. */
 .theme-toggle {

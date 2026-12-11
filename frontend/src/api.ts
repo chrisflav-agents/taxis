@@ -2,6 +2,8 @@ import type {
   Actor,
   ApiToken,
   ApiTokenCreated,
+  Identity,
+  OidcProviderInfo,
   Check,
   Comment,
   Event,
@@ -205,8 +207,20 @@ const refreshed = (prefix: string) => <T,>(result: T): T => {
 };
 
 export const api = {
-  googleLoginUrl: BASE + "/auth/google/login",
   githubLoginUrl: BASE + "/auth/github/login",
+  /** Where a sign-in with an OpenID Connect provider starts — under `/api`, like the GitHub one, so
+      the development server's proxy carries it. */
+  oidcLoginUrl: (p: OidcProviderInfo) => BASE + p.loginPath,
+  /** Start linking an account at `p` to the signed-in actor: a `POST` from this page (a plain link
+      would let another site start one), answered with where to send the browser. */
+  startOidcLink: (p: OidcProviderInfo) =>
+    req<{ url: string }>(`/auth/oidc/${encodeURIComponent(p.name)}/link`, { method: "POST" }),
+  listMyIdentities: () => req<Identity[]>("/me/identities"),
+  unlinkMyIdentity: (issuer: string, subject: string) =>
+    req<{ ok: boolean }>(
+      `/me/identities?issuer=${encodeURIComponent(issuer)}&subject=${encodeURIComponent(subject)}`,
+      { method: "DELETE" },
+    ),
 
   me: () => req<Actor>("/me"),
   /** Who's signed in and which sign-in methods exist, in one request. Succeeds signed out, with a
@@ -323,6 +337,12 @@ export const api = {
   deleteToken: (id: number) => req<unknown>(`/me/tokens/${id}`, { method: "DELETE" }),
 
   // Admin: manage another actor's tokens (e.g. mint a token for a bot).
+  listIdentities: (actorId: number) => req<Identity[]>(`/actors/${actorId}/identities`),
+  unlinkIdentity: (actorId: number, issuer: string, subject: string) =>
+    req<{ ok: boolean }>(
+      `/actors/${actorId}/identities?issuer=${encodeURIComponent(issuer)}&subject=${encodeURIComponent(subject)}`,
+      { method: "DELETE" },
+    ),
   listActorTokens: (actorId: number) => req<ApiToken[]>(`/actors/${actorId}/tokens`),
   createActorToken: (actorId: number, name: string) =>
     req<ApiTokenCreated>(`/actors/${actorId}/tokens`, { method: "POST", body: JSON.stringify({ name }) }),

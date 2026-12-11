@@ -6,10 +6,10 @@ import Taxis.Http.Client
 /-!
 # Authentication
 
-Google OAuth 2.0 (authorization-code flow) plus opaque server-side sessions stored in a
-`HttpOnly` cookie. A development-only email login (`auth.devLogin`) is provided for local
-use and tests, so the session/visibility machinery can be exercised without real Google
-credentials.
+GitHub OAuth 2.0 (authorization-code flow), the shared password, and opaque server-side sessions
+stored in a `HttpOnly` cookie. OpenID Connect providers — Google among them — are in
+`Taxis.Server.Oidc`. A development-only email login (`auth.devLogin`) is provided for local use
+and tests, so the session/visibility machinery can be exercised without a real provider.
 -/
 
 open Lean
@@ -29,11 +29,14 @@ private def toHex (bytes : ByteArray) : String := Id.run do
     s := (s.push hexChars[b.toNat >>> 4]!).push hexChars[b.toNat &&& 0xf]!
   return s
 
+/-- `n` cryptographically-random bytes. -/
+def randomBytes (n : Nat) : IO ByteArray := do
+  let h ← IO.FS.Handle.mk "/dev/urandom" .read
+  h.read n.toUSize
+
 /-- A cryptographically-random 256-bit token, hex-encoded. -/
 def randomToken : IO String := do
-  let h ← IO.FS.Handle.mk "/dev/urandom" .read
-  let bytes ← h.read 32
-  pure (toHex bytes)
+  pure (toHex (← randomBytes 32))
 
 private def isUnreserved (c : Char) : Bool :=
   c.isAlphanum || c == '-' || c == '_' || c == '.' || c == '~'
@@ -58,72 +61,6 @@ def sessionCookie (token : String) (secure : Bool) : String :=
 def clearCookie : String :=
   s!"{sessionCookieName}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
 
-/-! ## Google OAuth -/
-
-private def googleAuthEndpoint := "https://accounts.google.com/o/oauth2/v2/auth"
-private def googleTokenEndpoint := "https://oauth2.googleapis.com/token"
-private def googleUserinfoEndpoint := "https://openidconnect.googleapis.com/v1/userinfo"
-
-private def googleRedirectUri (ctx : AppContext) : String :=
-  s!"{ctx.config.publicBaseUrl}/auth/google/callback"
-
-/-- Redirect the user agent to Google's consent screen. Refused unless the *secret* is configured
-    too: without it the exchange in `googleCallbackH` cannot succeed, and failing here costs a
-    round trip where failing there costs a trip through Google's consent screen first. -/
-def googleLoginH (ctx : AppContext) : ApiM ApiResponse := do
-  match if ctx.config.googleConfigured then ctx.config.googleClientId else none with
-  | none => fail (.server "Google OAuth is not configured")
-  | some clientId =>
-    let params := s!"client_id={urlEncode clientId}&redirect_uri={urlEncode (googleRedirectUri ctx)}" ++
-      s!"&response_type=code&scope={urlEncode "openid email profile"}&access_type=online&prompt=select_account"
-    redirect s!"{googleAuthEndpoint}?{params}"
-
-/-- Upsert the actor for an authenticated Google identity, creating or linking as needed. -/
-private def upsertGoogleActor (db : Db.Conn) (sub email name : String) : IO Actor := do
-  match ← Db.getActorByGoogleSub db sub with
-  | some a => pure a
-  | none =>
-    match ← Db.getActorByEmail db email with
-    | some a => Db.linkGoogleSub db a.id sub; pure { a with googleSub := some sub }
-    | none => Db.createActor db { email, displayName := name, googleSub := some sub }
-
-/-- Handle Google's redirect back: exchange the code, load the profile, establish a session. -/
-def googleCallbackH (ctx : AppContext) (req : Req) : ApiM ApiResponse := do
-  let some clientId := ctx.config.googleClientId | fail (.server "Google OAuth is not configured")
-  let some clientSecret := ctx.config.googleClientSecret | fail (.server "Google OAuth is not configured")
-  let some code := req.query "code" | fail (.badRequest "missing authorization code")
-  let form := s!"code={urlEncode code}&client_id={urlEncode clientId}&client_secret={urlEncode clientSecret}" ++
-    s!"&redirect_uri={urlEncode (googleRedirectUri ctx)}&grant_type=authorization_code"
-  let tokenJson ← liftIO (Http.requestJson "POST" googleTokenEndpoint
-    #[("Content-Type", "application/x-www-form-urlencoded")] (some form))
-  let accessToken ← match tokenJson with
-    | .error e => fail (.unauthorized s!"token exchange failed: {e}")
-    | .ok j => match j.getObjValAs? String "access_token" with
-      | .ok t => pure t
-      | .error _ => fail (.unauthorized "no access_token in Google response")
-  let profile ← liftIO (Http.requestJson "GET" googleUserinfoEndpoint
-    #[("Authorization", s!"Bearer {accessToken}")] none)
-  let (sub, email, name) ← match profile with
-    | .error e => fail (.unauthorized s!"userinfo failed: {e}")
-    | .ok j =>
-      let sub := (j.getObjValAs? String "sub").toOption
-      let email := (j.getObjValAs? String "email").toOption
-      let name := (j.getObjValAs? String "name").toOption.getD (email.getD "")
-      match sub, email with
-      | some s, some e => pure (s, e, name)
-      | _, _ => fail (.unauthorized "incomplete Google profile")
-  let actor ← ctx.dbM (fun db => do
-    let a ← upsertGoogleActor db sub email name
-    -- Bootstrap: configured admin emails are granted admin on login.
-    if ctx.config.adminEmails.contains a.email && !a.admin then
-      Db.setActorAdmin db a.id true
-    pure a)
-  let token ← liftIO randomToken
-  ctx.dbM (fun db => Db.createSession db token actor.id sessionTtl)
-  let secure := ctx.config.publicBaseUrl.startsWith "https"
-  pure { status := .found, body := Json.mkObj [],
-         headers := #[("Location", "/"), ("Set-Cookie", sessionCookie token secure)] }
-
 /-! ## GitHub OAuth -/
 
 private def githubAuthEndpoint := "https://github.com/login/oauth/authorize"
@@ -143,7 +80,9 @@ private def githubApiHeaders (accessToken : String) : Array (String × String) :
   #[("Authorization", s!"Bearer {accessToken}"), ("Accept", "application/vnd.github+json"),
     ("User-Agent", "taxis")]
 
-/-- Redirect the user agent to GitHub's consent screen. Gated on the pair, as `googleLoginH` is. -/
+/-- Redirect the user agent to GitHub's consent screen. Refused unless the *secret* is configured
+    too: without it the exchange in `githubCallbackH` cannot succeed, and failing here costs a
+    round trip where failing there costs a trip through GitHub's consent screen first. -/
 def githubLoginH (ctx : AppContext) : ApiM ApiResponse := do
   match if ctx.config.githubConfigured then ctx.config.githubClientId else none with
   | none => fail (.server "GitHub OAuth is not configured")
@@ -224,6 +163,13 @@ def githubCallbackH (ctx : AppContext) (req : Req) : ApiM ApiResponse := do
 
 /-! ## Sessions -/
 
+/-- The OpenID Connect providers to offer, as `/session` and `/health` report them: the name, the
+    label for the button, and the path that starts a sign-in. Nothing else of the configuration —
+    the issuer and the client id are the provider's business and the operator's. -/
+def oidcProvidersJson (c : Config) : Json :=
+  Json.arr (c.oidcProviders.map fun p => Json.mkObj [
+    ("name", Json.str p.name), ("label", Json.str p.label), ("loginPath", Json.str p.loginPath)])
+
 /-- The current authenticated actor, or `401`. -/
 def meH (req : Req) : ApiM ApiResponse := do
   match req.actor with
@@ -249,6 +195,7 @@ def sessionH (ctx : AppContext) (req : Req) : ApiM ApiResponse := do
   ok (Json.mkObj [
     ("actor", match req.actor with | some a => toJson a | none => Json.null),
     ("centralPasswordEnabled", Json.bool ctx.config.centralPassword.isSome),
+    ("oidcProviders", oidcProvidersJson ctx.config),
     ("googleEnabled", Json.bool ctx.config.googleConfigured),
     ("githubEnabled", Json.bool ctx.config.githubConfigured),
     ("private", Json.bool ctx.config.privateMode),

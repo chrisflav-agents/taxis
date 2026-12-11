@@ -1,6 +1,9 @@
 import Taxis.Db
 import Taxis.Config
+import Taxis.Oidc
+import Taxis.Http.Client
 import Std.Sync.Mutex
+import Std.Data.HashMap
 
 /-!
 # Application context
@@ -11,6 +14,23 @@ concurrent connection handlers serialise their SQLite access) and the runtime co
 -/
 
 namespace Taxis
+
+/-- An outbound HTTP request answered with JSON: method, URL, headers, body. -/
+abbrev HttpJson :=
+  String → String → Array (String × String) → Option String → IO (Except String Lean.Json)
+
+/-- What is known about one OpenID Connect provider: its discovery document, and its signing keys.
+    Both are fetched on first use rather than at startup, so a provider that is down when the
+    server starts costs its own sign-in button and nothing else. -/
+structure OidcCacheEntry where
+  /-- The discovery document, and when it was fetched (seconds since the epoch). -/
+  discovery : Option (Oidc.Discovery × Int) := none
+  /-- The last failure to read the discovery document, and when (seconds since the epoch): it is
+      answered from here for a while rather than asked of the provider again on every click. -/
+  discoveryFailure : Option (String × Int) := none
+  keys : Array Oidc.Jwk := #[]
+  /-- When the keys were fetched (seconds since the epoch); `0` for never. -/
+  keysAt : Int := 0
 
 /-- Shared, thread-safe application context. -/
 structure AppContext where
@@ -35,6 +55,12 @@ structure AppContext where
       request path a comparison against an array the context already holds rather than a lookup
       by name per request. -/
   readGroupIds : Array GroupId := #[]
+  /-- How the server makes its own requests to OpenID providers. Swapped for an in-process fake
+      provider by the test suite. Bounded by `Http.Limits.outbound`: `https` only, redirects
+      included, and a time and size limit. -/
+  http : HttpJson := fun m u h b => Http.requestJson m u h b (Http.Limits.outbound u)
+  /-- Discovery documents and key sets, by provider name. -/
+  oidcCache : IO.Ref (Std.HashMap String OidcCacheEntry)
 
 namespace AppContext
 
@@ -79,7 +105,8 @@ def create (config : Config) : IO AppContext := do
     let reader ← Db.connectReadOnly config.dbPath
     Std.Mutex.new reader
   let readCursor ← IO.mkRef 0
-  pure { db, readers, readCursor, config, readGroupIds }
+  let oidcCache ← IO.mkRef {}
+  pure { db, readers, readCursor, config, readGroupIds, oidcCache }
 
 end AppContext
 

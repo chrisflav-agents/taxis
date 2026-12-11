@@ -14,7 +14,7 @@ host = "127.0.0.1"
 db = "issues.sqlite"
 frontendDir = "frontend/dist"
 
-# Public URL the server is reached at. Required for the Google/GitHub OAuth redirect URIs to be
+# Public URL the server is reached at. Required for the OpenID Connect/GitHub redirect URIs to be
 # correct, and used to build absolute links — set it to your real URL in production.
 baseUrl = "http://localhost:8080"
 
@@ -42,7 +42,7 @@ devLogin = false
 # Private mode: nothing is readable without a session — issues, comments, the graphs, the actor
 # list, the API reference, all of it. Off, only writes need one and anyone may read.
 #
-# The server refuses to start with this set and no way to sign in (see [auth.google],
+# The server refuses to start with this set and no way to sign in (see [[auth.oidc]],
 # [auth.github] or the password above), since every route would answer 401 for ever.
 private = false
 
@@ -55,9 +55,8 @@ private = false
 # Administrators may always read, whatever this says. Has no effect unless private = true.
 readGroups = []
 
-# Google OAuth client, for "Sign in with Google". While neither this nor [auth.github] is set the
-# API is open (single-user/local mode); once either is, writes need a session. The authorised
-# redirect URI is <baseUrl>/auth/google/callback.
+# Deprecated: Google sign-in, read as an [[auth.oidc]] provider named "google" (see below) that
+# keeps the redirect URI <baseUrl>/auth/google/callback. Prefer the [[auth.oidc]] form.
 [auth.google]
 # clientId = "…"
 # clientSecret = "…"
@@ -67,6 +66,28 @@ readGroups = []
 [auth.github]
 # clientId = "…"
 # clientSecret = "…"
+
+# OpenID Connect providers — one [[auth.oidc]] block each, none by default; each is a "Sign in
+# with <label>" button. Register <baseUrl>/auth/oidc/<name>/callback as the redirect URI. See the
+# README's "Sign-in with OpenID Connect" section.
+#
+# [[auth.oidc]]
+# name = "pyle"                           # lower-case letters, digits, - and _; used in the routes
+# label = "pyle"                          # what the button says after "Sign in with"
+# issuer = "https://auth.example.org"     # your pyle host, exactly as its discovery document says
+# clientId = "taxis"
+# clientSecret = "…"                      # leave out for a public client (PKCE only)
+# scopes = ["openid", "email", "profile"] # the default; pyle needs the client registered with email
+# linkVerifiedEmail = false               # match a first sign-in to an actor by verified email
+#
+# [[auth.oidc]]
+# name = "google"
+# label = "Google"
+# issuer = "https://accounts.google.com"
+# clientId = "…"
+# clientSecret = "…"
+# linkVerifiedEmail = true
+# prompt = "select_account"
 
 [github]
 # Personal-access token the server uses to call the GitHub API on your behalf: importing issues,

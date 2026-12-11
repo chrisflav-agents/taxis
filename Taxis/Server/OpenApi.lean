@@ -30,6 +30,9 @@ private def schemaObj (fields : List (String × Json)) (required : List String :
 
 private def idParam : Json :=
   obj [("name", str "id"), ("in", str "path"), ("required", jtrue), ("schema", typ "integer")]
+private def pathParam (name desc : String) : Json :=
+  obj [("name", str name), ("in", str "path"), ("required", jtrue), ("schema", typ "string"),
+    ("description", str desc)]
 private def queryParam (name desc : String) : Json :=
   obj [("name", str name), ("in", str "query"), ("schema", typ "string"), ("description", str desc)]
 
@@ -52,23 +55,29 @@ private def operation (tag summary : String) (params : List Json) (body : Option
 private def schemas : Json := obj [
   ("Error", schemaObj [("error", typ "string")]),
   ("Actor", schemaObj [("id", typ "integer"), ("email", typ "string"), ("displayName", typ "string"),
-    ("groups", arrayOf (typ "integer")), ("googleSub", nullable "string"), ("githubId", nullable "string"),
+    ("groups", arrayOf (typ "integer")), ("githubId", nullable "string"),
     ("admin", typ "boolean"), ("bot", typ "boolean")]),
   -- What `/actors`, `/actors/{id}` and an issue's `assignedActors` return: reduced by reader.
   ("PublicActor", obj [("type", str "object"),
     ("description", str ("An actor as the reader may see it. Anonymous readers get only id, displayName \
-      and bot. Signed-in readers also get email, groups and admin. googleSub and githubId are \
-      included only for administrators and for the actor themself.")),
+      and bot. Signed-in readers also get email, groups and admin. githubId is included only for \
+      administrators and for the actor themself; linked OpenID Connect identities only through \
+      /me/identities, for the actor themself, and /actors/{id}/identities, for administrators.")),
     ("properties", obj [("id", typ "integer"), ("displayName", typ "string"), ("bot", typ "boolean"),
       ("email", typ "string"), ("groups", arrayOf (typ "integer")), ("admin", typ "boolean"),
-      ("googleSub", nullable "string"), ("githubId", nullable "string")]),
+      ("githubId", nullable "string")]),
     ("required", arr ([str "id", str "displayName", str "bot"]))]),
   ("ActorInput", schemaObj [("email", typ "string"), ("displayName", typ "string"),
-    ("groups", arrayOf (typ "integer")), ("googleSub", typ "string"), ("githubId", typ "string"),
+    ("groups", arrayOf (typ "integer")), ("githubId", typ "string"),
     ("admin", typ "boolean"), ("bot", typ "boolean")] ["email", "displayName"]),
   ("ActorUpdate", schemaObj [("email", typ "string"), ("displayName", typ "string"),
-    ("groups", arrayOf (typ "integer")), ("googleSub", typ "string"), ("githubId", typ "string"),
+    ("groups", arrayOf (typ "integer")), ("githubId", typ "string"),
     ("admin", typ "boolean"), ("bot", typ "boolean")]),
+  ("Identity", schemaObj [("actorId", typ "integer"), ("provider", typ "string"),
+    ("issuer", typ "string"), ("subject", typ "string"), ("email", nullable "string"),
+    ("createdAt", typ "integer"), ("lastUsedAt", nullable "integer")]),
+  ("OidcProvider", schemaObj [("name", typ "string"), ("label", typ "string"),
+    ("loginPath", typ "string")]),
   ("Group", schemaObj [("id", typ "integer"), ("name", typ "string"), ("description", nullable "string")]),
   ("GroupInput", schemaObj [("name", typ "string"), ("description", typ "string")] ["name"]),
   ("Label", schemaObj [("id", typ "integer"), ("name", typ "string"), ("description", nullable "string"),
@@ -171,12 +180,22 @@ private def paths : Json := obj [
     [("200", jsonResp "Actor" (ref "Actor")), ("401", emptyResp "Not authenticated")])]),
   ("/session", obj [("get", operation "Auth" "The current actor (null when signed out), which sign-in methods are configured, and whether you may read this instance" [] none
     [("200", jsonResp "Session" (schemaObj [("actor", nullable "object"),
-      ("centralPasswordEnabled", typ "boolean"), ("googleEnabled", typ "boolean"),
+      ("centralPasswordEnabled", typ "boolean"), ("oidcProviders", arrayOf (ref "OidcProvider")),
+      ("googleEnabled", typ "boolean"),
       ("githubEnabled", typ "boolean"), ("private", typ "boolean"),
       ("canRead", typ "boolean")]))])]),
-  ("/auth/google/login", obj [("get", operation "Auth" "Redirect to Google consent" [] none
+  ("/auth/oidc/{name}/login", obj [("get", operation "Auth" "Start an OpenID Connect sign-in with a configured provider"
+    [pathParam "name" "Provider name"] none
+    [("302", emptyResp "Redirect to the provider")])]),
+  ("/auth/oidc/{name}/link", obj [("post", operation "Auth" "Start linking that provider's account to the actor of the browser session (not an API token); from the tracker's own pages only. Answers the URL to send the browser to"
+    [pathParam "name" "Provider name"] none
+    [("200", jsonResp "Where to go" (schemaObj [("url", typ "string")]))])]),
+  ("/auth/oidc/{name}/callback", obj [("get", operation "Auth" "OpenID Connect redirect URI"
+    [pathParam "name" "Provider name", queryParam "code" "Authorization code", queryParam "state" "State of the sign-in"] none
+    [("302", emptyResp "Redirect with session cookie")])]),
+  ("/auth/google/login", obj [("get", operation "Auth" "Deprecated alias of /auth/oidc/google/login, for [auth.google]" [] none
     [("302", emptyResp "Redirect")])]),
-  ("/auth/google/callback", obj [("get", operation "Auth" "OAuth callback" [queryParam "code" "Authorization code"] none
+  ("/auth/google/callback", obj [("get", operation "Auth" "Redirect URI of [auth.google]" [queryParam "code" "Authorization code"] none
     [("302", emptyResp "Redirect with session cookie")])]),
   ("/auth/github/login", obj [("get", operation "Auth" "Redirect to GitHub consent" [] none
     [("302", emptyResp "Redirect")])]),
@@ -275,6 +294,14 @@ private def paths : Json := obj [
       (some (jsonBody (schemaObj [("name", typ "string")]))) [("201", jsonResp "Created" (ref "ApiTokenCreated"))])]),
   ("/me/tokens/{id}", obj [("delete", operation "Auth" "Revoke one of your API tokens" [idParam] none [("200", jsonResp "Deleted" (ref "Deleted"))])]),
 
+  ("/me/identities", obj [
+    ("get", operation "Auth" "List your own linked OpenID Connect identities" [] none [("200", jsonResp "Identities" (arrayOf (ref "Identity")))]),
+    ("delete", operation "Auth" "Unlink one of your own OpenID Connect identities"
+      [queryParam "issuer" "Issuer", queryParam "subject" "Subject"] none [("200", emptyResp "Unlinked")])]),
+  ("/actors/{id}/identities", obj [
+    ("get", operation "Auth" "List an actor's linked OpenID Connect identities (admin only)" [idParam] none [("200", jsonResp "Identities" (arrayOf (ref "Identity")))]),
+    ("delete", operation "Auth" "Unlink one of an actor's OpenID Connect identities (admin only)"
+      [idParam, queryParam "issuer" "Issuer", queryParam "subject" "Subject"] none [("200", emptyResp "Unlinked")])]),
   ("/actors/{id}/tokens", obj [
     ("get", operation "Auth" "List another actor's API tokens (admin only)" [idParam] none [("200", jsonResp "Tokens" (arrayOf (ref "ApiToken")))]),
     ("post", operation "Auth" "Mint an API token for another actor, e.g. a bot (admin only); the secret is shown only once" [idParam]

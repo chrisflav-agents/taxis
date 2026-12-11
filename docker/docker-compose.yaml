@@ -20,7 +20,9 @@ services:
       ISSUES_ADMIN_EMAILS: ${ISSUES_ADMIN_EMAILS:-}
       # Set to enable single-password sign-in instead of/alongside Google/GitHub OAuth.
       ISSUES_CENTRAL_PASSWORD: ${ISSUES_CENTRAL_PASSWORD:-}
-      # Google OAuth (leave unset to run in open/local mode — see the README).
+      # OpenID Connect providers (pyle, Google, …) as a JSON array — see the README.
+      ISSUES_OIDC: ${ISSUES_OIDC:-}
+      # Deprecated: Google sign-in, read as an OpenID Connect provider named "google".
       ISSUES_GOOGLE_CLIENT_ID: ${ISSUES_GOOGLE_CLIENT_ID:-}
       ISSUES_GOOGLE_CLIENT_SECRET: ${ISSUES_GOOGLE_CLIENT_SECRET:-}
       # GitHub OAuth App (sign-in) — distinct from ISSUES_GITHUB_TOKEN below, see the README.
