@@ -25,6 +25,13 @@ checkInterval = 0
 # graph reads package manifests over the network; 0 disables the cache.
 repoDepsTtl = 3600
 
+# Reverse proxies whose X-Forwarded-For header is believed, as addresses or ranges
+# (e.g. ["127.0.0.1", "::1"] for a proxy on the same machine, or "172.16.0.0/12" for Docker's
+# networks). Empty means the header is ignored, since any client can send one. Behind a proxy,
+# name it here: otherwise every request seems to come from the proxy, and the limit on how many
+# sign-ins one address may start at once is shared by everybody.
+trustedProxies = []
+
 # Log every incoming request to stderr (the same as passing --verbose).
 verbose = false
 

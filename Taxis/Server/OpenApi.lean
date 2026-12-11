@@ -184,9 +184,11 @@ private def paths : Json := obj [
       ("googleEnabled", typ "boolean"),
       ("githubEnabled", typ "boolean"), ("private", typ "boolean"),
       ("canRead", typ "boolean")]))])]),
-  ("/auth/oidc/{name}/login", obj [("get", operation "Auth" "Start an OpenID Connect sign-in with a configured provider"
+  ("/auth/oidc/{name}/login", obj [("get", operation "Auth" "Start an OpenID Connect sign-in with a configured provider. With Accept: application/json, answers the URL to send the browser to instead of redirecting there. Limited per client address: 429 when too many are under way from one"
     [pathParam "name" "Provider name"] none
-    [("302", emptyResp "Redirect to the provider")])]),
+    [("302", emptyResp "Redirect to the provider"),
+     ("200", jsonResp "Where to go (Accept: application/json)" (schemaObj [("url", typ "string")])),
+     ("429", emptyResp "Too many sign-ins under way from this client; see Retry-After")])]),
   ("/auth/oidc/{name}/link", obj [("post", operation "Auth" "Start linking that provider's account to the actor of the browser session (not an API token); from the tracker's own pages only. Answers the URL to send the browser to"
     [pathParam "name" "Provider name"] none
     [("200", jsonResp "Where to go" (schemaObj [("url", typ "string")]))])]),

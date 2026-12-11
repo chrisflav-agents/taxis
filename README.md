@@ -123,6 +123,7 @@ frontendDir = "frontend/dist"             # built frontend assets
 baseUrl = "http://localhost:8080"         # public URL, used for the OAuth redirects
 checkInterval = 0                         # background check sweep, in seconds (0 disables)
 repoDepsTtl = 3600                        # repository dependency cache, in seconds (0 disables)
+trustedProxies = []                       # reverse proxies whose X-Forwarded-For is believed
 
 [auth]
 password = "…"                            # central login password; enables password sign-in
@@ -177,6 +178,7 @@ shell or placed in a `.env` file in the working directory; the full order is env
 | `ISSUES_DB` | `db` | SQLite database path |
 | `ISSUES_FRONTEND_DIR` | `frontendDir` | Directory of built frontend assets |
 | `ISSUES_BASE_URL` | `baseUrl` | Public URL (used for the OAuth redirects) |
+| `ISSUES_TRUSTED_PROXIES` | `trustedProxies` | Reverse proxies (addresses or CIDR ranges) whose `X-Forwarded-For` is believed — comma-separated in the variable, a list in the file. Empty ignores the header |
 | `ISSUES_CENTRAL_PASSWORD` | `auth.password` | Central login password; when set, password login is enabled |
 | `ISSUES_ADMIN_EMAILS` | `auth.adminEmails` | Emails granted admin on login — comma-separated in the variable, a list in the file |
 | `ISSUES_DEV_LOGIN` | `auth.devLogin` | Enables `POST /api/auth/dev-login` for local use |
@@ -250,6 +252,12 @@ browser that started the sign-in (a fresh `__Host-taxis_oidc` cookie per sign-in
 plain-http development setups). If the ID token carries no email, the userinfo endpoint is asked,
 when the provider has one. Requests to the provider are https only, redirects included (plain http
 only to a provider on localhost), and bounded to 10 s and 1 MiB.
+
+Anyone can start a sign-in, so starting them is limited per client: one address (one `/64` for
+IPv6) may have 30 sign-ins with one provider under way at once, and is answered `429` beyond that
+until some finish or expire. Behind a reverse proxy, list it in `trustedProxies` so the address is
+read from its `X-Forwarded-For`; otherwise every visitor shares the proxy's allowance. Past 50000
+sign-ins under way in total, the oldest are dropped rather than new ones refused.
 
 ### pyle
 

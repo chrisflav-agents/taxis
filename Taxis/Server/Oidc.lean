@@ -141,8 +141,8 @@ def oidcVerifyIdToken (ctx : AppContext) (p : OidcProvider) (d : Oidc.Discovery)
 /-- Start a sign-in — or, with `linkTo`, a link to that actor — with `p`: read its discovery
     document, record the sign-in under way, and return the URL to send the browser to and the
     binding cookie to set. Nothing is recorded unless discovery succeeded. -/
-private def startOidcLogin (ctx : AppContext) (p : OidcProvider) (linkTo : Option ActorId) :
-    ApiM (String × String) := do
+private def startOidcLogin (ctx : AppContext) (req : Req) (p : OidcProvider)
+    (linkTo : Option ActorId) : ApiM (String × String) := do
   let d ← match ← liftIO (oidcDiscover ctx p) with
     | .ok d => pure d
     | .error e => fail (.server e)
@@ -151,8 +151,11 @@ private def startOidcLogin (ctx : AppContext) (p : OidcProvider) (linkTo : Optio
   let verifier ← liftIO pkceVerifier
   let binding ← liftIO randomToken
   let recorded ← ctx.dbM (Db.createOidcLogin · state
-    { provider := p.name, nonce, verifier, binding := Crypto.sha256Hex binding, linkActorId := linkTo })
-  unless recorded do fail (.server "too many sign-ins are under way — try again in a few minutes")
+    { provider := p.name, nonce, verifier, binding := Crypto.sha256Hex binding, linkActorId := linkTo }
+    (req.client.getD ""))
+  unless recorded do
+    fail (.tooManyRequests s!"too many sign-ins with {p.label} have been started from your network \
+      — wait a few minutes and try again" 60)
   -- A link must be made by the person typing into the provider now, not by a remembered session.
   let prompt := if linkTo.isSome then some "login" else p.prompt
   let params := [("response_type", "code"), ("client_id", p.clientId),
@@ -163,14 +166,19 @@ private def startOidcLogin (ctx : AppContext) (p : OidcProvider) (linkTo : Optio
   let secure := ctx.config.publicBaseUrl.startsWith "https"
   return (s!"{d.authorizationEndpoint}{sep}{formEncode params}", bindingCookie binding secure)
 
-/-- `GET /auth/oidc/<name>/login` (and `/auth/google/login` for `[auth.google]`): start a sign-in. -/
+/-- `GET /auth/oidc/<name>/login` (and `/auth/google/login` for `[auth.google]`): start a sign-in.
+    A redirect to the provider, or — for the sign-in screen, which asks with
+    `Accept: application/json` so that it can show a refusal (a `429`) instead of navigating to
+    it — `{"url": …}` with the same cookie. -/
 def oidcLoginH (ctx : AppContext) (req : Req) (name : String) : ApiM ApiResponse := do
   let some p := ctx.config.oidcProvider? name
     | fail (.notFound s!"no sign-in provider named '{name}'")
   if req.query "link" |>.isSome then
     fail (.badRequest s!"linking an account is started with POST /auth/oidc/{name}/link")
-  let (url, cookie) ← startOidcLogin ctx p none
-  redirect url (some cookie)
+  let (url, cookie) ← startOidcLogin ctx req p none
+  if (req.header "accept").any (·.contains "application/json") then
+    pure { body := Json.mkObj [("url", url)], headers := #[("Set-Cookie", cookie)] }
+  else redirect url (some cookie)
 
 /-- The scheme, host and port of a URL: what an `Origin` header carries. -/
 def urlOrigin (url : String) : String :=
@@ -207,7 +215,7 @@ def oidcLinkH (ctx : AppContext) (req : Req) (name : String) : ApiM ApiResponse 
     fail (.forbidden "linking an account can only be started from this tracker's own pages")
   let some actor ← sessionActorOf ctx req
     | fail (.unauthorized "sign in in the browser first to link another account (API tokens cannot link accounts)")
-  let (url, cookie) ← startOidcLogin ctx p (some actor.id)
+  let (url, cookie) ← startOidcLogin ctx req p (some actor.id)
   pure { body := Json.mkObj [("url", url)], headers := #[("Set-Cookie", cookie)] }
 
 /-- The token request for an authorization code: the form, and the headers carrying the client's

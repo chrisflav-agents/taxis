@@ -33,14 +33,24 @@ def runApi (ctx : AppContext) (req : Req) : IO ApiResponse := do
 def headerValue (r : Request Body.Stream) (name : String) : Option String :=
   (Header.Name.ofString? name).bind (r.line.headers.get? ·) |>.map toString
 
+/-- Who a request is from, as limits per client count them: the connection's peer, or — when that
+    is one of `trustedProxies` — the client it forwards for (`Http.clientAddr`). -/
+def clientOf (config : Config) (r : Request Body.Stream) : Option String :=
+  (r.extensions.get Server.RemoteAddr).map fun peer =>
+    let forwarded := (Header.Name.ofString? "x-forwarded-for").bind (r.line.headers.getAll? ·)
+      |>.map (·.map toString) |>.getD #[]
+    Http.clientKey (Http.clientAddr config.trustedProxies peer.addr.ipAddr forwarded)
+
 /-- Build a `Req` from an incoming HTTP request, the API path segments (with the `api`
     prefix already stripped), and the already-read body. -/
-def toReq (r : Request Body.Stream) (segments : List String) (body : String) : Req :=
+def toReq (config : Config) (r : Request Body.Stream) (segments : List String) (body : String) :
+    Req :=
   { method := r.line.method
     segments := segments
     query := fun k => r.line.uri.query.get k
     body := body
-    header := headerValue r }
+    header := headerValue r
+    client := clientOf config r }
 
 /-- Guess a `Content-Type` from a file name. -/
 def contentTypeOf (name : String) : String :=
@@ -182,7 +192,7 @@ instance : Handler AppHandler where
     match apiSegs? with
     | some apiSegs =>
       let body ← req.body.readAll (maximumSize := some (8 * 1024 * 1024 : UInt64))
-      let apiResp ← (runApi h.ctx (toReq req apiSegs body) : IO ApiResponse)
+      let apiResp ← (runApi h.ctx (toReq h.ctx.config req apiSegs body) : IO ApiResponse)
       -- Successful reads get an `ETag` over their serialised body, so a client that already holds
       -- that exact payload can revalidate into a bodyless `304`. The issue list is re-fetched on
       -- almost every navigation, and is by far the largest thing the API returns.
@@ -213,7 +223,7 @@ instance : Handler AppHandler where
       | ["docs"] =>
         let actor ← (do
           if !h.ctx.config.privateMode then pure none
-          else pure (← resolveActor h.ctx (toReq req [] "")).actor : IO (Option Actor))
+          else pure (← resolveActor h.ctx (toReq h.ctx.config req [] "")).actor : IO (Option Actor))
         if h.ctx.mayRead actor then Response.ok.html OpenApi.docsHtml
         -- The same two answers the API routes give, for the same reason: `401` means signing in
         -- would help and `403` means it would not.

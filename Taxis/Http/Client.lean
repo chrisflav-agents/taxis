@@ -59,13 +59,36 @@ structure Limits where
   maxFilesize : Option Nat := none
 deriving Repr
 
+/-- Whether `url` is plain `http` to a loopback host: `localhost`, `127.0.0.1` or `[::1]`, with
+    or without a port.
+
+    Read off the URL's authority — everything between `://` and the first `/`, `?` or `#` — rather
+    than its first few characters: `http://localhost:1@evil.example/` starts like a loopback URL
+    and goes to `evil.example`, as `localhost:1` is its user name and password. An authority with
+    user information in it, or anything `curl` might read differently (a backslash, a port that is
+    not digits), is not counted as loopback at all. -/
+def isLoopbackHttp (url : String) : Bool := Id.run do
+  if (url.take 7).toString.toLower != "http://" then return false
+  let authority := (url.drop 7).takeWhile (fun c => c != '/' && c != '?' && c != '#') |>.toString
+  if authority.any (fun c => c == '@' || c == '\\' || c == '%') then return false
+  let (host, port) :=
+    if authority.startsWith "[" then
+      match authority.splitOn "]" with
+      | [h, p] => (h ++ "]", p)
+      | _ => ("", "")
+    else
+      match authority.splitOn ":" with
+      | [h] => (h, "")
+      | [h, p] => (h, ":" ++ p)
+      | _ => ("", "")
+  let portOk := port.isEmpty || (port.startsWith ":" && (port.drop 1).all Char.isDigit)
+  return portOk && ["localhost", "127.0.0.1", "[::1]"].contains host.toLower
+
 /-- The limits for requests to OpenID providers. Plain `http` is allowed for the first request
-    only to a loopback address — a provider on the developer's machine, the one place
-    configuration and discovery accept an `http` issuer — and never on a redirect. -/
+    only to a loopback address (`isLoopbackHttp`) — a provider on the developer's machine, the one
+    place configuration and discovery accept an `http` issuer — and never on a redirect. -/
 def Limits.outbound (url : String) : Limits :=
-  { httpsOnly := !(url.startsWith "http://localhost:" || url.startsWith "http://localhost/" ||
-      url.startsWith "http://127.0.0.1:" || url.startsWith "http://127.0.0.1/")
-    maxTime := some 10, maxFilesize := some 1048576 }
+  { httpsOnly := !isLoopbackHttp url, maxTime := some 10, maxFilesize := some 1048576 }
 
 /-- The curl config (`curl -K -`) for one request. Pure, so what goes on the wire is testable
     without a network: one `option = "value"` per line.

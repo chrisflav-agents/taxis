@@ -29,6 +29,8 @@ inductive ApiError where
   | forbidden (msg : String)
   | notFound (msg : String)
   | unprocessable (msg : String)
+  /-- `429`: the client asked too often; `retryAfter` seconds is when it may usefully ask again. -/
+  | tooManyRequests (msg : String) (retryAfter : Nat)
   | server (msg : String)
 
 def ApiError.status : ApiError → Status
@@ -37,13 +39,18 @@ def ApiError.status : ApiError → Status
   | .forbidden _ => .forbidden
   | .notFound _ => .notFound
   | .unprocessable _ => .unprocessableEntity
+  | .tooManyRequests .. => .tooManyRequests
   | .server _ => .internalServerError
 
 def ApiError.message : ApiError → String
   | .badRequest m | .unauthorized m | .forbidden m | .notFound m | .unprocessable m | .server m => m
+  | .tooManyRequests m _ => m
 
 def ApiError.toResponse (e : ApiError) : ApiResponse :=
-  { status := e.status, body := Json.mkObj [("error", e.message)] }
+  let headers := match e with
+    | .tooManyRequests _ s => #[("Retry-After", toString s)]
+    | _ => #[]
+  { status := e.status, body := Json.mkObj [("error", e.message)], headers }
 
 /-- The monad API handlers run in: `IO` with a typed error channel. -/
 abbrev ApiM := ExceptT ApiError IO

@@ -735,6 +735,16 @@ private def outboundChecks : List (String × Bool) :=
        && has (cc "http://localhost:9000/jwks") "proto-redir = \"=https\""),
    ("outbound: localhost.evil.example is not loopback",
      has (cc "http://localhost.evil.example/jwks") "proto = \"=https\""),
+   ("outbound: user information before a host is not loopback",
+     has (cc "http://localhost:1@evil.example/") "proto = \"=https\""
+       && has (cc "http://127.0.0.1@evil.example/") "proto = \"=https\""
+       && has (cc "http://localhost:@evil.example/x") "proto = \"=https\""),
+   ("outbound: loopback is read off the host, ports and all",
+     Http.isLoopbackHttp "http://localhost" && Http.isLoopbackHttp "http://127.0.0.1:8080/x?y#z"
+       && Http.isLoopbackHttp "http://[::1]:9000/" && Http.isLoopbackHttp "HTTP://LOCALHOST/"
+       && !Http.isLoopbackHttp "http://localhost:80x/" && !Http.isLoopbackHttp "http://localhost\\@evil.example/"
+       && !Http.isLoopbackHttp "http://127.0.0.1.evil.example/" && !Http.isLoopbackHttp "https://localhost/"
+       && !Http.isLoopbackHttp "http://localhost%40evil.example/"),
    ("plugins and the CLI are not bounded", !mentions (Http.curlConfig "GET" "http://h/x") "proto"),
    ("discovery: the RFC 9207 iss parameter flag is read",
      let disco (v : Option Bool) := Json.mkObj ([("issuer", Json.str "https://p.example"),
@@ -900,25 +910,55 @@ private def oidcDbChecks : IO (List (String × Bool)) := do
   -- Sign-ins under way are good once, and not for ever.
   let login : OidcLogin := { provider := "pyle", nonce := "n", verifier := "v", binding := "b",
                              linkActorId := none }
-  let _ ← createOidcLogin db "state-1" login
+  let _ ← createOidcLogin db "state-1" login "192.0.2.1"
   let first ← takeOidcLogin db "state-1"
   let second ← takeOidcLogin db "state-1"
-  let _ ← createOidcLogin db "state-old" login
+  let _ ← createOidcLogin db "state-old" login "192.0.2.1"
   db.exec "UPDATE oidc_logins SET created_at = unixepoch() - 3600 WHERE state = 'state-old'"
   out := out ++ [
     ("a state is taken once", first.map (·.nonce) == some "n" && second.isNone),
     ("an unknown state is nothing", (← takeOidcLogin db "never").isNone),
     ("a stale state is refused", (← takeOidcLogin db "state-old").isNone)]
-  -- Anyone may start a sign-in, so how many can be under way at once is bounded.
-  db.exec s!"WITH RECURSIVE k(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM k WHERE i < {maxPendingLogins})
-    INSERT INTO oidc_logins (state, provider, nonce, verifier, binding)
-    SELECT 'flood-' || i, 'pyle', 'n', 'v', 'b' FROM k"
-  let refused ← createOidcLogin db "one-too-many" login
-  db.exec "UPDATE oidc_logins SET created_at = unixepoch() - 3600 WHERE state LIKE 'flood-%'"
-  let afterExpiry ← createOidcLogin db "after-expiry" login
+  -- Anyone may start a sign-in, so how many one client can have under way at once is bounded —
+  -- and reaching that bound is that client's problem alone.
+  for k in [0:maxPendingLoginsPerClient] do
+    let _ ← createOidcLogin db s!"busy-{k}" login "198.51.100.7"
+  let refused ← createOidcLogin db "one-too-many" login "198.51.100.7"
+  let other ← createOidcLogin db "someone-else" login "198.51.100.8"
+  let otherProvider ← createOidcLogin db "other-provider" { login with provider := "google" } "198.51.100.7"
+  db.exec "UPDATE oidc_logins SET created_at = unixepoch() - 3600 WHERE state LIKE 'busy-%'"
+  let afterExpiry ← createOidcLogin db "after-expiry" login "198.51.100.7"
   out := out ++ [
-    ("no sign-in is recorded beyond the bound", !refused && (← takeOidcLogin db "one-too-many").isNone),
+    ("one client gets no more sign-ins under way than its bound",
+      !refused && (← takeOidcLogin db "one-too-many").isNone),
+    ("another client still signs in when one is at its bound",
+      other && (← takeOidcLogin db "someone-else").isSome),
+    ("the bound is per provider", otherProvider && (← takeOidcLogin db "other-provider").isSome),
     ("expired sign-ins make room again", afterExpiry && (← takeOidcLogin db "after-expiry").isSome)]
+  -- Everyone together is bounded too, by dropping the oldest rather than refusing: many clients
+  -- each within their bound cannot lock out the next one.
+  db.exec "DELETE FROM oidc_logins"
+  let _ ← createOidcLogin db "oldest" login "192.0.2.50"
+  db.exec "UPDATE oidc_logins SET created_at = unixepoch() - 300 WHERE state = 'oldest'"
+  db.exec s!"WITH RECURSIVE k(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM k WHERE i < {maxPendingLogins - 1})
+    INSERT INTO oidc_logins (state, provider, nonce, verifier, binding, client, created_at)
+    SELECT 'flood-' || i, 'pyle', 'n', 'v', 'b', 'flood-' || i, unixepoch() - 60 FROM k"
+  let full ← countOidcLogins db
+  let newcomer ← createOidcLogin db "newcomer" login "192.0.2.51"
+  let afterNewcomer ← countOidcLogins db
+  out := out ++ [
+    ("a sign-in is recorded with the table full", full == maxPendingLogins && newcomer),
+    ("the table stays at its bound", afterNewcomer == maxPendingLogins),
+    ("the oldest sign-in under way is the one dropped", (← takeOidcLogin db "oldest").isNone),
+    ("and the new one is good", (← takeOidcLogin db "newcomer").isSome)]
+  -- With a small bound, a burst keeps the table at it, the newest kept.
+  db.exec "DELETE FROM oidc_logins"
+  for k in [0:25] do
+    let _ ← createOidcLogin db s!"burst-{k}" login s!"203.0.113.{k}" (total := 10)
+  out := out ++ [
+    ("a burst from many clients leaves the table at its bound",
+      (← countOidcLogins db) == 10 && (← takeOidcLogin db "burst-24").isSome
+        && (← takeOidcLogin db "burst-0").isNone)]
   pure out
 
 /-- An in-process OpenID provider for `AppContext.http`: discovery, a JWKS, and a token endpoint
@@ -977,6 +1017,40 @@ private def runGet (ctx : AppContext) (segments : List String) (query : List (St
 private def respHeader (r : Except ApiError ApiResponse) (name : String) : Option String :=
   match r with | .ok resp => (resp.headers.find? (·.1 == name)).map (·.2) | .error _ => none
 
+/-- Who a request is from, behind proxies or not. -/
+private def clientAddrChecks : List (String × Bool) :=
+  let ip (s : String) := (Http.parseIp? s).get!
+  let ranges (xs : List String) := xs.toArray.map fun r => (Http.IpRange.parse? r).get!
+  let key (trusted : List String) (peer : String) (xff : Array String) :=
+    Http.clientKey (Http.clientAddr (ranges trusted) (ip peer) xff)
+  [("client: without trusted proxies the peer is the client, whatever it forwards",
+     key [] "198.51.100.7" #["203.0.113.9"] == "198.51.100.7"),
+   ("client: an untrusted peer's X-Forwarded-For is not read",
+     key ["127.0.0.1"] "198.51.100.7" #["203.0.113.9"] == "198.51.100.7"),
+   ("client: a trusted proxy's last hop is the client",
+     key ["127.0.0.1"] "127.0.0.1" #["203.0.113.9"] == "203.0.113.9"),
+   ("client: what the client put in front of it is not believed",
+     key ["127.0.0.1"] "127.0.0.1" #["1.2.3.4, 203.0.113.9"] == "203.0.113.9"
+       && key ["127.0.0.1"] "127.0.0.1" #["1.2.3.4", "203.0.113.9"] == "203.0.113.9"),
+   ("client: a chain of trusted proxies is walked, ranges included",
+     key ["127.0.0.1", "10.0.0.0/8"] "127.0.0.1" #["6.6.6.6, 203.0.113.9, 10.1.2.3"] == "203.0.113.9"),
+   ("client: garbage from a trusted proxy stops at the proxy",
+     key ["127.0.0.1"] "127.0.0.1" #["not-an-address"] == "127.0.0.1"),
+   ("client: no header from a trusted proxy leaves the proxy",
+     key ["127.0.0.1"] "127.0.0.1" #[] == "127.0.0.1"),
+   ("client: an IPv6 client counts as its /64",
+     key [] "2001:db8:1:2:3:4:5:6" #[] == "2001:db8:1:2::/64"
+       && key [] "2001:db8:1:2:ffff::1" #[] == "2001:db8:1:2::/64"),
+   ("client: an IPv4-mapped address is the IPv4 address",
+     key [] "::ffff:198.51.100.7" #[] == "198.51.100.7"
+       && (Http.IpRange.parse? "198.51.100.0/24").get!.contains (ip "::ffff:198.51.100.7")),
+   ("client: bracketed IPv6 in the header",
+     key ["::1"] "::1" #["[2001:db8::1]"] == "2001:db8:0:0::/64"),
+   ("client: ranges parse and check their prefix",
+     (Http.IpRange.parse? "10.0.0.0/33").isNone && (Http.IpRange.parse? "nope").isNone
+       && !(Http.IpRange.parse? "10.0.0.0/8").get!.contains (ip "11.0.0.1")
+       && (Http.IpRange.parse? "fd00::/8").get!.contains (ip "fd12::1"))]
+
 private def cookieValue (setCookie : Option String) : Option String :=
   setCookie.bind fun c => ((c.splitOn ";").head!.splitOn "=")[1]?
 
@@ -992,6 +1066,47 @@ private def startLogin (ctx : AppContext) (cookie : Option String)
     | some loc => parseQuery ((loc.splitOn "?")[1]?.getD "")
     | none => []
   pure (r, params, cookieValue (respHeader r "Set-Cookie"))
+
+/-- Starting sign-ins is limited per client at the handler: `429` for the one at its bound,
+    business as usual for everyone else. -/
+private def oidcLimitChecks : IO (List (String × Bool)) := do
+  let path : System.FilePath := "/tmp/issues-oidc-limit-test.sqlite"
+  for suffix in ["", "-wal", "-shm"] do
+    try IO.FS.removeFile (path.toString ++ suffix) catch _ => pure ()
+  let issuer := "https://op.test"
+  let provider : OidcProvider := { name := "fake", label := "Fake", issuer, clientId := "taxis-client",
+                                   clientSecret := some "s3cret" }
+  let base ← AppContext.create { dbPath := path, publicBaseUrl := "https://taxis.test",
+                                 oidcProviders := #[provider] }
+  let fake : FakeProvider := { issuer, codes := ← IO.mkRef [], rotated := ← IO.mkRef false,
+                               jwksFetches := ← IO.mkRef 0, issParam := ← IO.mkRef false }
+  let ctx := { base with http := fake.http }
+  let start (client : String) (accept : Option String := none) : IO (Except ApiError ApiResponse) := do
+    let req : Req := { method := .get, segments := ["auth", "oidc", "fake", "login"],
+                       query := fun _ => none, body := "", client := some client,
+                       header := fun h => if h == "accept" then accept else none }
+    (dispatch ctx req).run
+  let mut busy := true
+  for _ in [0:Db.maxPendingLoginsPerClient] do
+    busy := busy && (respHeader (← start "198.51.100.7") "Location").isSome
+  let limited ← start "198.51.100.7"
+  let other ← start "198.51.100.8"
+  let asJson ← start "198.51.100.9" (some "application/json")
+  let limitedJson ← start "198.51.100.7" (some "application/json")
+  let is429 (r : Except ApiError ApiResponse) := match r with
+    | .error e => e.status == .tooManyRequests && e.toResponse.headers.contains ("Retry-After", "60")
+        && mentions e.message "try again"
+    | .ok _ => false
+  pure [
+    ("limit: a client's sign-ins start normally up to its bound", busy),
+    ("limit: past it the client is answered 429, with Retry-After", is429 limited),
+    ("limit: another client's sign-in still starts", (respHeader other "Location").isSome),
+    ("limit: the sign-in screen gets the URL as JSON, and the cookie",
+      match asJson with
+      | .ok r => r.status == .ok && (r.body.getObjValAs? String "url").toOption.any
+          (·.startsWith s!"{issuer}/authorize?") && (respHeader asJson "Set-Cookie").isSome
+      | .error _ => false),
+    ("limit: and the refusal as an error it can show", is429 limitedJson)]
 
 /-- The whole sign-in, against `FakeProvider`: login redirect, callback, token exchange with PKCE
     and client authentication, ID token verification, session. -/
@@ -1912,9 +2027,10 @@ def main : IO Unit := do
   for (name, ok) in ← actorPrivacyChecks do check name ok
 
   IO.println "OpenID Connect"
-  for (name, ok) in idTokenChecks ++ malformedChecks ++ outboundChecks ++ jwksChecks ++ discoveryChecks ++ oidcMiscChecks do check name ok
+  for (name, ok) in idTokenChecks ++ malformedChecks ++ outboundChecks ++ clientAddrChecks ++ jwksChecks ++ discoveryChecks ++ oidcMiscChecks do check name ok
   for (name, ok) in ← oidcDbChecks do check name ok
   for (name, ok) in ← oidcEndToEndChecks do check name ok
+  for (name, ok) in ← oidcLimitChecks do check name ok
 
   IO.println "Timestamp formatting"
   let iso (s : Int64) : String := Client.epochToIso8601Pure ⟨s⟩

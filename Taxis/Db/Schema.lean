@@ -15,7 +15,7 @@ the FTS5 extension.
 namespace Taxis.Db
 
 /-- The schema version this build expects. -/
-def schemaVersion : Int64 := 15
+def schemaVersion : Int64 := 16
 
 /-- The complete DDL, safe to run repeatedly. -/
 def schemaSql : String :=
@@ -54,7 +54,9 @@ def schemaSql : String :=
     verifier TEXT NOT NULL,
     binding TEXT NOT NULL,
     link_actor_id INTEGER REFERENCES actors(id) ON DELETE CASCADE,
-    created_at INTEGER NOT NULL DEFAULT (unixepoch())
+    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    -- Who started it (`Http.clientKey`), which is what the limit per client counts.
+    client TEXT NOT NULL DEFAULT ''
   );
 
   CREATE TABLE IF NOT EXISTS groups (
@@ -273,6 +275,12 @@ def migrate (db : Conn) : IO Unit := do
       SELECT 'https://accounts.google.com', google_sub, id, 'google' FROM actors
       WHERE google_sub IS NOT NULL AND google_sub != '';
     UPDATE actors SET google_sub = NULL WHERE google_sub IS NOT NULL" catch _ => pure ()
+  -- v16: sign-ins under way are limited per client, so each records who started it.
+  try db.exec "ALTER TABLE oidc_logins ADD COLUMN client TEXT NOT NULL DEFAULT ''" catch _ => pure ()
+  try db.exec "CREATE INDEX IF NOT EXISTS idx_oidc_logins_client ON oidc_logins(client, provider)"
+    catch _ => pure ()
+  try db.exec "CREATE INDEX IF NOT EXISTS idx_oidc_logins_created ON oidc_logins(created_at)"
+    catch _ => pure ()
   let rows ← (← db query!"SELECT version FROM schema_version LIMIT 1" as VersionRow).toArray
   if rows.isEmpty then
     db exec!"INSERT INTO schema_version (version) VALUES ({schemaVersion})"

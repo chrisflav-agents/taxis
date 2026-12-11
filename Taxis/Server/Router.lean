@@ -25,6 +25,9 @@ structure Req where
   header : String → Option String := fun _ => none
   /-- The authenticated actor, if the request carried a valid session. -/
   actor : Option Actor := none
+  /-- Who the request is from, as limits per client count them (`Http.clientKey` of
+      `Http.clientAddr`); `none` where nothing says, as for a request the test suite makes. -/
+  client : Option String := none
 
 /-- Name of the session cookie. -/
 def sessionCookieName : String := "issues_session"

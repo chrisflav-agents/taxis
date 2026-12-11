@@ -150,19 +150,38 @@ structure OidcLogin where
   linkActorId : Option ActorId
 deriving SQLite.Row, Inhabited, Repr
 
-/-- The most sign-ins that may be under way at once. Anyone can start one without signing in, so
-    without a bound the table would grow as fast as someone could ask. -/
-def maxPendingLogins : Nat := 10000
+/-- The most sign-ins one client may have under way with one provider at once. Anyone can start
+    one without signing in, so this is what stops one client from filling the table: past it, that
+    client is refused until some of its sign-ins finish or expire, and nobody else notices. Room
+    for an office or a campus behind one address to sign in together. -/
+def maxPendingLoginsPerClient : Nat := 30
 
-/-- Record a sign-in under way, and forget the ones that have outlived `loginTtl`. `false`, and
-    nothing recorded, when `maxPendingLogins` are already under way. -/
-def createOidcLogin (db : Conn) (state : String) (l : OidcLogin) : IO Bool := do
+/-- The most sign-ins that may be under way at once, from everyone. Past it the oldest are dropped
+    rather than new ones refused: a refusal here would let enough clients together lock everyone
+    out of signing in, where dropping one costs only a sign-in that has been waiting longest for
+    its callback — each is tied to one browser by its cookie, and lives `loginTtl` at most anyway. -/
+def maxPendingLogins : Nat := 50000
+
+/-- Record a sign-in under way, started by `client` (`Http.clientKey`), and forget the ones that
+    have outlived `loginTtl` — and, past `maxPendingLogins`, the oldest. `false`, and nothing
+    recorded, when `client` already has `maxPendingLoginsPerClient` under way with this provider. -/
+def createOidcLogin (db : Conn) (state : String) (l : OidcLogin) (client : String)
+    (perClient : Nat := maxPendingLoginsPerClient) (total : Nat := maxPendingLogins) : IO Bool := do
   db exec!"DELETE FROM oidc_logins WHERE created_at < unixepoch() - {loginTtl}"
-  let pending ← (← db query!"SELECT COUNT(*) FROM oidc_logins" as Int64).toArray
-  if ((pending[0]?.map (·.toNatClampNeg)).getD 0) ≥ maxPendingLogins then return false
-  db exec!"INSERT INTO oidc_logins (state, provider, nonce, verifier, binding, link_actor_id)
-    VALUES ({state}, {l.provider}, {l.nonce}, {l.verifier}, {l.binding}, {l.linkActorId})"
+  let mine ← (← db query!"SELECT COUNT(*) FROM oidc_logins
+    WHERE client = {client} AND provider = {l.provider}" as Int64).toArray
+  if ((mine[0]?.map (·.toNatClampNeg)).getD 0) ≥ perClient then return false
+  db exec!"INSERT INTO oidc_logins (state, provider, nonce, verifier, binding, link_actor_id, client)
+    VALUES ({state}, {l.provider}, {l.nonce}, {l.verifier}, {l.binding}, {l.linkActorId}, {client})"
+  let keep : Int64 := total.toInt64
+  db exec!"DELETE FROM oidc_logins WHERE rowid IN (SELECT rowid FROM oidc_logins
+    ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET {keep})"
   return true
+
+/-- How many sign-ins are under way, expired ones not yet forgotten included. -/
+def countOidcLogins (db : Conn) : IO Nat := do
+  let rows ← (← db query!"SELECT COUNT(*) FROM oidc_logins" as Int64).toArray
+  return (rows[0]?.map (·.toNatClampNeg)).getD 0
 
 /-- Consume the sign-in under way for `state`: it is deleted whether or not it is still fresh, so
     a state is good for one callback at most. -/

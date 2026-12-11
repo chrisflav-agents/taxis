@@ -211,6 +211,11 @@ export const api = {
   /** Where a sign-in with an OpenID Connect provider starts — under `/api`, like the GitHub one, so
       the development server's proxy carries it. */
   oidcLoginUrl: (p: OidcProviderInfo) => BASE + p.loginPath,
+  /** Start a sign-in with `p` from the sign-in screen: the same request the link above makes, asked
+      for as JSON so that a refusal (too many sign-ins started from this address) comes back as an
+      error the screen can show rather than a page the browser navigates to. */
+  startOidcLogin: (p: OidcProviderInfo) =>
+    req<{ url: string }>(p.loginPath, { headers: { Accept: "application/json" } }),
   /** Start linking an account at `p` to the signed-in actor: a `POST` from this page (a plain link
       would let another site start one), answered with where to send the browser. */
   startOidcLink: (p: OidcProviderInfo) =>

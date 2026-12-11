@@ -1,5 +1,6 @@
 import Taxis.Toml
 import Std.Data.HashMap
+import Taxis.Http.ClientAddr
 
 /-!
 # Runtime configuration
@@ -108,6 +109,11 @@ structure Config where
       context, and `Config.load` keeps it out of `currentConfig` entirely — do not read it after
       startup. -/
   fileStores : Option Json := none
+  /-- Reverse proxies whose `X-Forwarded-For` is believed, as addresses or ranges. Empty — the
+      default — means the header is never read, as a client can send one of its own; behind a
+      proxy that leaves every request looking like it came from the proxy, so limits that count
+      per client (starting a sign-in) count all of them together. See `Http.clientAddr`. -/
+  trustedProxies : Array Http.IpRange := #[]
   /-- Log every incoming request to stderr (enabled with `--verbose`). -/
   verbose : Bool := false
 deriving Inhabited
@@ -421,7 +427,7 @@ private def Sources.oidc (s : Sources) : IO (Array OidcProvider) := do
 
 /-- Every setting the configuration file understands, as a dotted path. -/
 private def knownKeys : List (List String) :=
-  [["port"], ["host"], ["db"], ["frontendDir"], ["baseUrl"], ["verbose"],
+  [["port"], ["host"], ["db"], ["frontendDir"], ["baseUrl"], ["verbose"], ["trustedProxies"],
    ["checkInterval"], ["repoDepsTtl"], ["filestores"],
    ["auth", "password"], ["auth", "adminEmails"], ["auth", "devLogin"],
    ["auth", "private"], ["auth", "readGroups"],
@@ -491,6 +497,11 @@ def Config.load (configPath : Option System.FilePath := none)
     privateMode := (← s.bool "ISSUES_PRIVATE" ["auth", "private"]).getD false
     readGroups := (← s.strings "ISSUES_READ_GROUPS" ["auth", "readGroups"]).getD []
     fileStores := ← s.fileStores
+    trustedProxies := ← ((← s.strings "ISSUES_TRUSTED_PROXIES" ["trustedProxies"]).getD []).toArray.mapM
+      fun r => match Http.IpRange.parse? r with
+        | some range => pure range
+        | none => throw <| IO.userError
+            s!"trustedProxies: '{r}' is not an IP address or range (like 10.0.0.0/8 or ::1)"
     verbose := (← s.bool "ISSUES_VERBOSE" ["verbose"]).getD false }
   -- A private instance nobody can sign in to is not a locked tracker, it is a broken one: every
   -- route answers 401 and no route can ever change that. Refused here rather than discovered from

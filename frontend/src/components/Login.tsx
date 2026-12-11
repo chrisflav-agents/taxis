@@ -99,6 +99,7 @@ function SignInButtons({ auth, onChange, primary }: {
   auth: Session | null; onChange: () => void; primary?: boolean;
 }) {
   const [showPasswordForm, setShowPasswordForm] = useState(false);
+  const [signInError, setSignInError] = useState<string | null>(null);
   // On the full-page gate these buttons are the only thing to do, so the first one leads.
   const cls = (first: boolean) => (primary && first ? "primary" : undefined);
   const providers = auth?.oidcProviders ?? [];
@@ -107,9 +108,18 @@ function SignInButtons({ auth, onChange, primary }: {
 
   return (
     <>
+      {/* Asked for first rather than navigated to, so that a refusal — too many sign-ins started
+          from this address — is a message here instead of a page of JSON. The link stays for
+          opening in a new tab. */}
       {providers.map((p, i) => (
-        <a key={p.name} href={api.oidcLoginUrl(p)}><button className={cls(i === 0)}>Sign in with {p.label}</button></a>
+        <a key={p.name} href={api.oidcLoginUrl(p)} onClick={(e) => {
+          e.preventDefault();
+          setSignInError(null);
+          api.startOidcLogin(p).then((r) => { window.location.href = r.url; })
+            .catch((err: unknown) => setSignInError(err instanceof Error ? err.message : String(err)));
+        }}><button className={cls(i === 0)}>Sign in with {p.label}</button></a>
       ))}
+      {signInError && <div className="error small">{signInError}</div>}
       {github && <a href={api.githubLoginUrl}><button className={cls(providers.length === 0)}>Sign in with GitHub</button></a>}
       {password && (
         <button className={cls(providers.length === 0 && !github)} onClick={() => setShowPasswordForm(true)}>
