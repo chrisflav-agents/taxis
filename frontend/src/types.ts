@@ -44,11 +44,13 @@ export interface PublicActor {
 export interface OidcProviderInfo {
   name: string;
   label: string;
-  /** Where a sign-in starts; append `?link=1` to link the account to the signed-in actor instead. */
+  /** Where a sign-in starts. Linking an account to the signed-in actor is a `POST` instead
+      (`api.startOidcLink`). */
   loginPath: string;
 }
 
-/** An OpenID Connect identity linked to an actor. Administrators only (`/actors/{id}/identities`). */
+/** An OpenID Connect identity linked to an actor: the actor's own (`/me/identities`), or any for
+    administrators (`/actors/{id}/identities`). */
 export interface Identity {
   actorId: number;
   provider: string;

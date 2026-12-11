@@ -1130,6 +1130,7 @@ def dispatch (ctx : AppContext) (req : Req) : ApiM ApiResponse := do
   | .get, ["session"] => sessionH ctx req
   | .get, ["auth", "oidc", name, "login"] => oidcLoginH ctx req name
   | .get, ["auth", "oidc", name, "callback"] => oidcCallbackH ctx req name
+  | .post, ["auth", "oidc", name, "link"] => oidcLinkH ctx req name
   -- `[auth.google]`'s routes, kept so its registered redirect URI goes on working.
   | .get, ["auth", "google", "login"] => oidcLoginH ctx req "google"
   | .get, ["auth", "google", "callback"] => oidcCallbackH ctx req "google"
@@ -1203,6 +1204,8 @@ def dispatch (ctx : AppContext) (req : Req) : ApiM ApiResponse := do
   | .post, ["me", "tokens"] => createTokenH ctx req
   | .delete, ["me", "tokens", id] => deleteTokenH ctx (← Req.parseId id) req
 
+  | .get, ["me", "identities"] => listMyIdentitiesH ctx req
+  | .delete, ["me", "identities"] => unlinkMyIdentityH ctx req
   | .get, ["actors", id, "identities"] => listIdentitiesH ctx (← Req.parseId id) req
   | .delete, ["actors", id, "identities"] => unlinkIdentityH ctx (← Req.parseId id) req
 

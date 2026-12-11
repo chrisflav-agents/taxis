@@ -47,17 +47,48 @@ def curlQuote (s : String) : String := Id.run do
       | c => out.push c
   return out.push '"'
 
+/-- Bounds on an outbound request the server makes on its own account (to OpenID providers), where
+    the far end is not trusted to be well-behaved. `{}` is no bound at all: what plugins and the
+    command-line client use. -/
+structure Limits where
+  /-- Use `https` only, for the request and for every redirect it follows. -/
+  httpsOnly : Bool := false
+  /-- Give up after this many seconds. -/
+  maxTime : Option Nat := none
+  /-- Refuse a response body larger than this many bytes. -/
+  maxFilesize : Option Nat := none
+deriving Repr
+
+/-- The limits for requests to OpenID providers. Plain `http` is allowed for the first request
+    only to a loopback address — a provider on the developer's machine, the one place
+    configuration and discovery accept an `http` issuer — and never on a redirect. -/
+def Limits.outbound (url : String) : Limits :=
+  { httpsOnly := !(url.startsWith "http://localhost:" || url.startsWith "http://localhost/" ||
+      url.startsWith "http://127.0.0.1:" || url.startsWith "http://127.0.0.1/")
+    maxTime := some 10, maxFilesize := some 1048576 }
+
 /-- The curl config (`curl -K -`) for one request. Pure, so what goes on the wire is testable
     without a network: one `option = "value"` per line.
 
     `data-raw` rather than `data-binary`: it is the one data option that never reads a value
     starting with `@` as a file name to upload. -/
 def curlConfig (method : String) (url : String) (headers : Array (String × String) := #[])
-    (body : Option String := none) (caBundle : Option String := none) : String :=
+    (body : Option String := none) (caBundle : Option String := none) (limits : Limits := {}) :
+    String :=
   let lines : Array String := #[
     "silent", "show-error", "location",
     s!"request = {curlQuote method}",
     s!"write-out = {curlQuote "\n%{http_code}"}"]
+  let lines := if limits.httpsOnly then lines.push s!"proto = {curlQuote "=https"}" else lines
+  -- Redirects are followed (`location`); where any request is bounded, so are they.
+  let bounded := limits.httpsOnly || limits.maxTime.isSome || limits.maxFilesize.isSome
+  let lines := if bounded then lines.push s!"proto-redir = {curlQuote "=https"}" else lines
+  let lines := match limits.maxTime with
+    | some t => lines.push s!"max-time = {curlQuote (toString t)}"
+    | none => lines
+  let lines := match limits.maxFilesize with
+    | some n => lines.push s!"max-filesize = {curlQuote (toString n)}"
+    | none => lines
   let lines := lines ++ headers.map fun (k, v) => s!"header = {curlQuote s!"{k}: {v}"}"
   let lines := match body with
     | some b => lines.push s!"data-raw = {curlQuote b}"
@@ -82,9 +113,9 @@ private def feed (h : IO.FS.Handle) (s : String) : IO Unit := do
 
 /-- Perform an HTTP request via `curl`. Headers are `(name, value)` pairs. -/
 def request (method : String) (url : String)
-    (headers : Array (String × String) := #[]) (body : Option String := none) :
-    IO (Except String Response) := do
-  let config := curlConfig method url headers body (← caBundleFromEnv)
+    (headers : Array (String × String) := #[]) (body : Option String := none)
+    (limits : Limits := {}) : IO (Except String Response) := do
+  let config := curlConfig method url headers body (← caBundleFromEnv) limits
   let child ← try
       IO.Process.spawn { cmd := "curl", args := #["-K", "-"],
                          stdin := .piped, stdout := .piped, stderr := .piped }
@@ -121,9 +152,9 @@ def errorMessage (body : String) : String :=
 /-- Perform a request and parse the body as JSON, requiring a 2xx status. A non-2xx answer is
     reported as `HTTP <status>: <message>`. -/
 def requestJson (method : String) (url : String)
-    (headers : Array (String × String) := #[]) (body : Option String := none) :
-    IO (Except String Json) := do
-  match ← request method url headers body with
+    (headers : Array (String × String) := #[]) (body : Option String := none)
+    (limits : Limits := {}) : IO (Except String Json) := do
+  match ← request method url headers body limits with
   | .error e => return .error e
   | .ok resp =>
     if resp.status < 200 || resp.status >= 300 then

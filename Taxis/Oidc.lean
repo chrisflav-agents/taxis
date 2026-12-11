@@ -184,7 +184,7 @@ private def intClaim? (j : Json) (k : String) : Option Int :=
   | _ => none
 
 /-- Validate an ID token's claims (OpenID Connect Core §3.1.3.7): issuer, audience (and `azp`),
-    expiry and issue time with leeway, and the nonce of this sign-in. -/
+    expiry, issue time and `nbf` (when present) with leeway, and the nonce of this sign-in. -/
 def validateClaims (e : Expect) (j : Json) : Except String Claims := do
   let iss ← (j.getObjValAs? String "iss").mapError fun _ => "ID token has no iss"
   unless e.issuers.contains iss do throw s!"ID token issuer '{iss}' is not the configured issuer"
@@ -202,6 +202,8 @@ def validateClaims (e : Expect) (j : Json) : Except String Claims := do
   if exp + e.leeway ≤ e.now then throw "ID token has expired"
   let some iat := intClaim? j "iat" | throw "ID token has no iat"
   if iat > e.now + e.leeway then throw "ID token was issued in the future (iat)"
+  if let some nbf := intClaim? j "nbf" then
+    if nbf > e.now + e.leeway then throw "ID token is not valid yet (nbf)"
   match (j.getObjValAs? String "nonce").toOption with
   | some n => if n != e.nonce then throw "ID token nonce does not match this sign-in"
   | none => throw "ID token has no nonce"
@@ -230,6 +232,9 @@ structure Discovery where
   codeChallengeMethods : Array String := #[]
   /-- Defaults to `client_secret_basic`, as OpenID Connect Discovery §3 specifies. -/
   tokenEndpointAuthMethods : Array String := #["client_secret_basic"]
+  /-- `authorization_response_iss_parameter_supported`: the provider names itself in its
+      authorization responses (RFC 9207), so a response without `iss` is not from it. -/
+  issParameterSupported : Bool := false
 deriving Repr, BEq
 
 /-- The discovery URL for an issuer. -/
@@ -261,7 +266,9 @@ def Discovery.parse (issuer : String) (j : Json) : Except String Discovery := do
     jwksUri := ← str "jwks_uri"
     userinfoEndpoint := (j.getObjValAs? String "userinfo_endpoint").toOption
     codeChallengeMethods := (strs "code_challenge_methods_supported").getD #[]
-    tokenEndpointAuthMethods := (strs "token_endpoint_auth_methods_supported").getD #["client_secret_basic"] }
+    tokenEndpointAuthMethods := (strs "token_endpoint_auth_methods_supported").getD #["client_secret_basic"]
+    issParameterSupported :=
+      (j.getObjValAs? Bool "authorization_response_iss_parameter_supported").toOption.getD false }
   for url in [d.authorizationEndpoint, d.tokenEndpoint, d.jwksUri] ++ d.userinfoEndpoint.toList do
     unless endpointAllowed issuer url do throw s!"discovery document names a non-https endpoint: {url}"
   if !d.codeChallengeMethods.isEmpty && !d.codeChallengeMethods.contains "S256" then

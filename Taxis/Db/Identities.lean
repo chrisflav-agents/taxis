@@ -150,11 +150,19 @@ structure OidcLogin where
   linkActorId : Option ActorId
 deriving SQLite.Row, Inhabited, Repr
 
-/-- Record a sign-in under way, and forget the ones that have outlived `loginTtl`. -/
-def createOidcLogin (db : Conn) (state : String) (l : OidcLogin) : IO Unit := do
+/-- The most sign-ins that may be under way at once. Anyone can start one without signing in, so
+    without a bound the table would grow as fast as someone could ask. -/
+def maxPendingLogins : Nat := 10000
+
+/-- Record a sign-in under way, and forget the ones that have outlived `loginTtl`. `false`, and
+    nothing recorded, when `maxPendingLogins` are already under way. -/
+def createOidcLogin (db : Conn) (state : String) (l : OidcLogin) : IO Bool := do
   db exec!"DELETE FROM oidc_logins WHERE created_at < unixepoch() - {loginTtl}"
+  let pending ← (← db query!"SELECT COUNT(*) FROM oidc_logins" as Int64).toArray
+  if ((pending[0]?.map (·.toNatClampNeg)).getD 0) ≥ maxPendingLogins then return false
   db exec!"INSERT INTO oidc_logins (state, provider, nonce, verifier, binding, link_actor_id)
     VALUES ({state}, {l.provider}, {l.nonce}, {l.verifier}, {l.binding}, {l.linkActorId})"
+  return true
 
 /-- Consume the sign-in under way for `state`: it is deleted whether or not it is still fresh, so
     a state is good for one callback at most. -/

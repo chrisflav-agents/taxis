@@ -51,8 +51,10 @@ private def urlValue (c : Char) : Option Nat :=
   else if c == '_' then some 63
   else none
 
-/-- Decode unpadded base64url. `none` for a character outside the alphabet (padding included) or a
-    length no encoding produces. -/
+/-- Decode unpadded base64url. `none` for a character outside the alphabet (padding included), a
+    length no encoding produces, or a final character with bits set below the last whole byte: those
+    bits are zero in the one canonical encoding of the bytes, and accepting other spellings would
+    let one signature be written several ways. -/
 def base64UrlDecode? (s : String) : Option ByteArray := do
   let cs := s.toList.toArray
   if cs.size % 4 == 1 then none
@@ -66,6 +68,7 @@ def base64UrlDecode? (s : String) : Option ByteArray := do
     if bits ≥ 8 then
       bits := bits - 8
       out := out.push (UInt8.ofNat ((acc >>> bits) &&& 0xff))
+  if acc &&& ((1 <<< bits) - 1) != 0 then none
   return out
 
 /-- Decode unpadded base64url into UTF-8 text. -/

@@ -210,7 +210,17 @@ export const api = {
   githubLoginUrl: BASE + "/auth/github/login",
   /** Where a sign-in with an OpenID Connect provider starts — under `/api`, like the GitHub one, so
       the development server's proxy carries it. */
-  oidcLoginUrl: (p: OidcProviderInfo, link = false) => BASE + p.loginPath + (link ? "?link=1" : ""),
+  oidcLoginUrl: (p: OidcProviderInfo) => BASE + p.loginPath,
+  /** Start linking an account at `p` to the signed-in actor: a `POST` from this page (a plain link
+      would let another site start one), answered with where to send the browser. */
+  startOidcLink: (p: OidcProviderInfo) =>
+    req<{ url: string }>(`/auth/oidc/${encodeURIComponent(p.name)}/link`, { method: "POST" }),
+  listMyIdentities: () => req<Identity[]>("/me/identities"),
+  unlinkMyIdentity: (issuer: string, subject: string) =>
+    req<{ ok: boolean }>(
+      `/me/identities?issuer=${encodeURIComponent(issuer)}&subject=${encodeURIComponent(subject)}`,
+      { method: "DELETE" },
+    ),
 
   me: () => req<Actor>("/me"),
   /** Who's signed in and which sign-in methods exist, in one request. Succeeds signed out, with a

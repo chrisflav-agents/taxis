@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from "react";
-import type { Actor, Session } from "../types";
+import type { Actor, Identity, Session } from "../types";
 import { api } from "../api";
 import { ActorName } from "./ActorName";
 import { Modal } from "./Modal";
@@ -10,7 +10,30 @@ import { Modal } from "./Modal";
 // move between constantly — and made the bar change width when you signed in.
 function AccountMenu({ me, auth, onChange }: { me: Actor; auth: Session | null; onChange: () => void }) {
   const [open, setOpen] = useState(false);
+  const [identities, setIdentities] = useState<Identity[]>([]);
+  const [linkError, setLinkError] = useState<string | null>(null);
   const ref = useRef<HTMLDivElement>(null);
+  const providers = auth?.oidcProviders ?? [];
+
+  // Your linked sign-ins are a way into your account, so you can see each of them, and drop one.
+  useEffect(() => {
+    if (!open || providers.length === 0) return;
+    api.listMyIdentities().then(setIdentities).catch(() => setIdentities([]));
+  }, [open, providers.length]);
+
+  // Linking is a POST from this page; the answer says where the provider's sign-in is.
+  const link = (p: (typeof providers)[number]) => {
+    setLinkError(null);
+    api.startOidcLink(p).then((r) => { window.location.href = r.url; })
+      .catch((e: unknown) => setLinkError(e instanceof Error ? e.message : String(e)));
+  };
+  const unlink = (i: Identity) => {
+    const label = providers.find((p) => p.name === i.provider)?.label ?? i.provider;
+    if (!window.confirm(`Unlink your ${label} account${i.email ? ` (${i.email})` : ""}? You will no longer be able to sign in with it.`)) return;
+    api.unlinkMyIdentity(i.issuer, i.subject)
+      .then(() => setIdentities((xs) => xs.filter((x) => x !== i)))
+      .catch((e: unknown) => setLinkError(e instanceof Error ? e.message : String(e)));
+  };
 
   useEffect(() => {
     if (!open) return;
@@ -44,9 +67,19 @@ function AccountMenu({ me, auth, onChange }: { me: Actor; auth: Session | null; 
           <a role="menuitem" href="#/tokens" onClick={() => setOpen(false)}>API tokens</a>
           {/* Linking another sign-in to this account: how an account that signs in with GitHub or
               the password gains an OpenID Connect identity, and so a way in once those are gone. */}
-          {(auth?.oidcProviders ?? []).map((p) => (
-            <a key={p.name} role="menuitem" href={api.oidcLoginUrl(p, true)}>Link {p.label} account</a>
+          {identities.map((i) => (
+            <div key={`${i.issuer} ${i.subject}`} className="account-identity small" title={`${i.issuer} — ${i.subject}`}>
+              <span className="faint">
+                Signs in with {providers.find((p) => p.name === i.provider)?.label ?? i.provider}
+                {i.email ? ` (${i.email})` : ""}
+              </span>
+              <button onClick={() => unlink(i)}>Unlink</button>
+            </div>
           ))}
+          {providers.map((p) => (
+            <button key={p.name} role="menuitem" onClick={() => link(p)}>Link {p.label} account</button>
+          ))}
+          {linkError && <div className="error small">{linkError}</div>}
           {me.admin && <a role="menuitem" href="#/admin" onClick={() => setOpen(false)}>Admin</a>}
           <a role="menuitem" href="/docs" target="_blank" rel="noreferrer">API reference ↗</a>
           <button role="menuitem" onClick={() => { setOpen(false); api.logout().then(onChange); }}>Sign out</button>

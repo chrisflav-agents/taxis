@@ -635,6 +635,114 @@ private def idTokenChecks : List (String × Bool) :=
               emailVerified := true, name := some "Alice" }),
    ("a string email_verified is read", Oidc.readVerified (Json.mkObj [("email_verified", "true")]))]
 
+/-- Signatures, tokens and encodings that are malformed rather than merely wrong: each must be
+    refused by the check meant for it, not by luck further on. -/
+private def malformedChecks : List (String × Bool) :=
+  let es := mintEs256 "ec1" testClaims
+  let rs := mintRs256 "rsa1" testClaims
+  let partsOf (t : String) := t.splitOn "."
+  let signingInput (t : String) := ".".intercalate ((partsOf t).take 2)
+  let sigOf (t : String) := (Crypto.base64UrlDecode? ((partsOf t)[2]!)).getD ByteArray.empty
+  let withSig (t : String) (sig : ByteArray) := s!"{signingInput t}.{Crypto.base64UrlEncode sig}"
+  let n := Crypto.P256.n
+  let r := Crypto.natOfBytes ((sigOf es).extract 0 32)
+  let s := Crypto.natOfBytes ((sigOf es).extract 32 64)
+  let ecSig (r s : Nat) := Crypto.bytesOfNat r 32 ++ Crypto.bytesOfNat s 32
+  let ecVerifies (sig : ByteArray) :=
+    Crypto.P256.verify testEcX testEcY (signingInput es).toUTF8 sig
+  let rsaKey : Crypto.RsaPublicKey := { n := testRsaN, e := 65537 }
+  let rsaVerifies (key : Crypto.RsaPublicKey) (sig : ByteArray) :=
+    Crypto.rsaVerifySha256 key (signingInput rs).toUTF8 sig
+  let k := Crypto.byteLength testRsaN
+  let rsaE (e : Nat) := Oidc.parseJwks (Json.mkObj [("keys", Json.arr #[
+    Json.mkObj [("kty", "RSA"), ("kid", "e"), ("n", Json.str (b64Nat testRsaN)), ("e", Json.str (b64Nat e))]])])
+  let withHeader (h : Json) :=
+    let si := s!"{b64Json h}.{b64Json testClaims}"
+    s!"{si}.{Crypto.base64UrlEncode (Crypto.rsaSignSha256 testRsaN testRsaD si.toUTF8)}"
+  let raw (s : String) := Crypto.base64UrlEncode s.toUTF8
+  let (h, p, sig) := match partsOf rs with | [h, p, sig] => (h, p, sig) | _ => ("", "", "")
+  [("ECDSA: the signature as minted verifies", ecVerifies (ecSig r s)),
+   ("ECDSA: r = 0 is refused", !ecVerifies (ecSig 0 s)),
+   ("ECDSA: s = 0 is refused", !ecVerifies (ecSig r 0)),
+   ("ECDSA: r = n is refused", !ecVerifies (ecSig n s)),
+   ("ECDSA: s = n is refused", !ecVerifies (ecSig r n)),
+   ("ECDSA: r + n (the same r mod n) is refused",
+     r + n ≥ 2 ^ 256 || !ecVerifies (ecSig (r + n) s)),
+   ("ECDSA: s ≥ n is refused", !ecVerifies (ecSig r (2 ^ 256 - 1))),
+   ("ES256: a 63-byte signature is refused", refusedWith (withSig es ((sigOf es).extract 1 64)) "signature"),
+   ("ES256: a 65-byte signature is refused",
+     refusedWith (withSig es (ByteArray.mk #[0] ++ sigOf es)) "signature"),
+   ("ES256: a DER-encoded signature length is refused",
+     refusedWith (withSig es (ByteArray.mk (Array.replicate 70 1))) "signature"),
+   ("RSA: the signature as minted verifies", rsaVerifies rsaKey (sigOf rs)),
+   ("RSA: a signature one byte short is refused", !rsaVerifies rsaKey ((sigOf rs).extract 1 k)),
+   ("RSA: a signature with a leading zero byte added is refused",
+     !rsaVerifies rsaKey (ByteArray.mk #[0] ++ sigOf rs)),
+   ("RSA: s = n is refused", !rsaVerifies rsaKey (Crypto.bytesOfNat testRsaN k)),
+   ("RSA: s ≥ n is refused", !rsaVerifies rsaKey (Crypto.bytesOfNat (2 ^ (8 * k) - 1) k)),
+   ("RSA: s + n (the same s mod n) is refused",
+     !rsaVerifies rsaKey (Crypto.bytesOfNat (Crypto.natOfBytes (sigOf rs) + testRsaN) k)),
+   ("RSA: an even e is refused", !rsaVerifies { rsaKey with e := 65536 } (sigOf rs)),
+   ("RSA: e = 1 is refused", !rsaVerifies { rsaKey with e := 1 } (sigOf rs)),
+   ("JWKS: an RSA key with an even e is skipped", (rsaE 65536).isEmpty),
+   ("JWKS: an RSA key with e = 1 is skipped", (rsaE 1).isEmpty),
+   ("JWKS: an RSA key with e = 3 is read", (rsaE 3).size == 1),
+   ("JWS: two parts are refused", refusedWith s!"{h}.{p}" "three"),
+   ("JWS: four parts are refused", refusedWith s!"{h}.{p}.{sig}.{sig}" "three"),
+   ("JWS: bad base64 in the header is refused", refusedWith s!"{h}!.{p}.{sig}" "header encoding"),
+   ("JWS: bad base64 in the payload is refused", refusedWith s!"{h}.{p}=.{sig}" "payload encoding"),
+   ("JWS: bad base64 in the signature is refused", refusedWith s!"{h}.{p}.{sig}+" "signature encoding"),
+   ("JWS: a header that is not JSON is refused", refusedWith s!"{raw "not json"}.{p}.{sig}" "malformed JWS header"),
+   ("JWS: a payload that is not JSON is refused", refusedWith s!"{h}.{raw "{nope"}.{sig}" "malformed JWS payload"),
+   ("JWS: a header that is not UTF-8 is refused",
+     refusedWith s!"{Crypto.base64UrlEncode (ByteArray.mk #[0xff, 0xfe])}.{p}.{sig}" "header encoding"),
+   ("JWS: a crit header is refused, even correctly signed",
+     refusedWith (withHeader (Json.mkObj [("alg", "RS256"), ("kid", "rsa1"), ("crit", Json.arr #["exp"]), ("exp", 1)]))
+       "critical"),
+   ("JWS: a kid naming an RSA key on an ES256 token is not tried with it",
+     unknownKeyIs (verifyTest (mintEs256 "rsa1" testClaims)) "rsa1"),
+   ("base64url: a non-canonical final character is refused",
+     (Crypto.base64UrlDecode? "YR").isNone && (Crypto.base64UrlDecode? "YWJ").isNone
+       && (Crypto.base64UrlDecode? "YQ").map (·.toList) == some [0x61]
+       && (Crypto.base64UrlDecode? "YWI").map (·.toList) == some [0x61, 0x62]),
+   ("JWS: a signature re-spelled with non-zero trailing bits is refused",
+     -- 256 bytes are 342 characters, the last carrying 2 bits of the signature and 4 spare ones
+     -- (so it is one of A, Q, g, w); set the lowest spare bit.
+     let last := sig.toList.getLast!
+     let bumped := if last == 'A' then 'B' else if last == 'Q' then 'R' else if last == 'g' then 'h'
+       else if last == 'w' then 'x' else last
+     bumped != last &&
+       refusedWith s!"{h}.{p}.{String.ofList (sig.toList.dropLast ++ [bumped])}" "signature encoding")] ++
+  bothAlgs "a token not valid yet (nbf) is refused" (fun mint =>
+    refusedWith (mint (testClaims (extra := [("nbf", toJson (1800000000 + 120 : Int))]))) "nbf") ++
+  bothAlgs "nbf within the leeway is accepted" (fun mint =>
+    isOk (verifyTest (mint (testClaims (extra := [("nbf", toJson (1800000000 + 30 : Int))])))))
+
+/-- What outbound requests to a provider are held to. -/
+private def outboundChecks : List (String × Bool) :=
+  let cc (url : String) := Http.curlConfig "GET" url (limits := Http.Limits.outbound url)
+  let has (c l : String) := (c.splitOn "\n").contains l
+  [("outbound: https only, on redirects too",
+     has (cc "https://op.example/jwks") "proto = \"=https\""
+       && has (cc "https://op.example/jwks") "proto-redir = \"=https\""),
+   ("outbound: bounded in time and size",
+     has (cc "https://op.example/jwks") "max-time = \"10\""
+       && has (cc "https://op.example/jwks") "max-filesize = \"1048576\""),
+   ("outbound: plain http to a non-loopback host is not allowed",
+     has (cc "http://op.example/jwks") "proto = \"=https\""),
+   ("outbound: a loopback provider may be plain http, but not redirect to it",
+     !has (cc "http://localhost:9000/jwks") "proto = \"=https\""
+       && has (cc "http://localhost:9000/jwks") "proto-redir = \"=https\""),
+   ("outbound: localhost.evil.example is not loopback",
+     has (cc "http://localhost.evil.example/jwks") "proto = \"=https\""),
+   ("plugins and the CLI are not bounded", !mentions (Http.curlConfig "GET" "http://h/x") "proto"),
+   ("discovery: the RFC 9207 iss parameter flag is read",
+     let disco (v : Option Bool) := Json.mkObj ([("issuer", Json.str "https://p.example"),
+       ("authorization_endpoint", "https://p.example/a"), ("token_endpoint", "https://p.example/t"),
+       ("jwks_uri", "https://p.example/j")] ++ (v.map fun b => [("authorization_response_iss_parameter_supported", Json.bool b)]).getD [])
+     let flag (v : Option Bool) := (Oidc.Discovery.parse "https://p.example" (disco v)).toOption.map (·.issParameterSupported)
+     flag (some true) == some true && flag (some false) == some false && flag none == some false)]
+
 private def jwksChecks : List (String × Bool) :=
   let parse (k : Json) := Oidc.parseJwks (Json.mkObj [("keys", Json.arr #[k])])
   [("JWKS: a symmetric key is skipped",
@@ -792,15 +900,25 @@ private def oidcDbChecks : IO (List (String × Bool)) := do
   -- Sign-ins under way are good once, and not for ever.
   let login : OidcLogin := { provider := "pyle", nonce := "n", verifier := "v", binding := "b",
                              linkActorId := none }
-  createOidcLogin db "state-1" login
+  let _ ← createOidcLogin db "state-1" login
   let first ← takeOidcLogin db "state-1"
   let second ← takeOidcLogin db "state-1"
-  createOidcLogin db "state-old" login
+  let _ ← createOidcLogin db "state-old" login
   db.exec "UPDATE oidc_logins SET created_at = unixepoch() - 3600 WHERE state = 'state-old'"
   out := out ++ [
     ("a state is taken once", first.map (·.nonce) == some "n" && second.isNone),
     ("an unknown state is nothing", (← takeOidcLogin db "never").isNone),
     ("a stale state is refused", (← takeOidcLogin db "state-old").isNone)]
+  -- Anyone may start a sign-in, so how many can be under way at once is bounded.
+  db.exec s!"WITH RECURSIVE k(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM k WHERE i < {maxPendingLogins})
+    INSERT INTO oidc_logins (state, provider, nonce, verifier, binding)
+    SELECT 'flood-' || i, 'pyle', 'n', 'v', 'b' FROM k"
+  let refused ← createOidcLogin db "one-too-many" login
+  db.exec "UPDATE oidc_logins SET created_at = unixepoch() - 3600 WHERE state LIKE 'flood-%'"
+  let afterExpiry ← createOidcLogin db "after-expiry" login
+  out := out ++ [
+    ("no sign-in is recorded beyond the bound", !refused && (← takeOidcLogin db "one-too-many").isNone),
+    ("expired sign-ins make room again", afterExpiry && (← takeOidcLogin db "after-expiry").isSome)]
   pure out
 
 /-- An in-process OpenID provider for `AppContext.http`: discovery, a JWKS, and a token endpoint
@@ -813,13 +931,16 @@ private structure FakeProvider where
   /-- Sign with a new EC key (`ec2`) instead of the RSA key: a key rotation. -/
   rotated : IO.Ref Bool
   jwksFetches : IO.Ref Nat
+  /-- Say in discovery that authorization responses name their issuer (RFC 9207). -/
+  issParam : IO.Ref Bool
 
 private def FakeProvider.http (p : FakeProvider) : HttpJson := fun method url headers body => do
   if method == "GET" && url == s!"{p.issuer}/.well-known/openid-configuration" then
     return .ok (Json.mkObj [("issuer", Json.str p.issuer),
       ("authorization_endpoint", Json.str s!"{p.issuer}/authorize"),
       ("token_endpoint", Json.str s!"{p.issuer}/token"), ("jwks_uri", Json.str s!"{p.issuer}/jwks"),
-      ("code_challenge_methods_supported", Json.arr #["S256"])])
+      ("code_challenge_methods_supported", Json.arr #["S256"]),
+      ("authorization_response_iss_parameter_supported", Json.bool (← p.issParam.get))])
   if method == "GET" && url == s!"{p.issuer}/jwks" then
     p.jwksFetches.modify (· + 1)
     let keys := if ← p.rotated.get then #[rsaJwk "rsa1", ecJwk "ec2"] else #[rsaJwk "rsa1"]
@@ -881,10 +1002,12 @@ private def oidcEndToEndChecks : IO (List (String × Bool)) := do
   let issuer := "https://op.test"
   let provider : OidcProvider := { name := "fake", label := "Fake", issuer, clientId := "taxis-client",
                                    clientSecret := some "s3cret" }
+  let down : OidcProvider := { name := "down", label := "Down", issuer := "https://down.test",
+                               clientId := "taxis-client" }
   let base ← AppContext.create { dbPath := path, publicBaseUrl := "https://taxis.test",
-                                 oidcProviders := #[provider], adminEmails := ["boss@op.test"] }
+                                 oidcProviders := #[provider, down], adminEmails := ["boss@op.test"] }
   let fake : FakeProvider := { issuer, codes := ← IO.mkRef [], rotated := ← IO.mkRef false,
-                               jwksFetches := ← IO.mkRef 0 }
+                               jwksFetches := ← IO.mkRef 0, issParam := ← IO.mkRef false }
   let ctx := { base with http := fake.http }
   let now ← nowSeconds
   let claimsFor (nonce sub email : String) :=
@@ -907,9 +1030,13 @@ private def oidcEndToEndChecks : IO (List (String × Bool)) := do
         && params.lookup "redirect_uri" == some "https://taxis.test/auth/oidc/fake/callback"
         && params.lookup "scope" == some "openid email profile"
         && (params.lookup "state").any (·.length == 64) && (nonceOf params).length == 64),
-    ("login sets the browser-binding cookie",
-      (respHeader login "Set-Cookie").any (·.startsWith "taxis_oidc=") && binding.any (·.length == 64))]
-  let bindingCookie := binding.map (s!"taxis_oidc={·}")
+    ("login sets the browser-binding cookie, __Host- on https",
+      (respHeader login "Set-Cookie").any (fun c => c.startsWith "__Host-taxis_oidc=" &&
+        mentions c "; Path=/;" && mentions c "; Secure" && !mentions c "Domain")
+        && binding.any (·.length == 64)),
+    ("a sign-in does not ask the provider to sign in again", params.lookup "prompt" == none)]
+  let ck (b : Option String) := b.map (s!"__Host-taxis_oidc={·}")
+  let bindingCookie := ck binding
   fake.approve params "code-1" (claimsFor (nonceOf params) "boss-sub" "boss@op.test")
   let cb ← callback params "code-1" bindingCookie [("iss", issuer)]
   let signedIn ← match cookieValue (respHeader cb "Set-Cookie") with
@@ -924,55 +1051,162 @@ private def oidcEndToEndChecks : IO (List (String × Bool)) := do
       ((← ctx.withDb (getIdentity · issuer "boss-sub")).map (·.actorId)) == signedIn.map (·.id))]
   -- The same callback again: the state is spent.
   out := out ++ [("a callback is good once", isUnauthorized (← callback params "code-1" bindingCookie))]
-  -- Signing in again on the same browser reuses the cookie; another browser cannot finish it.
+  -- Every sign-in gets a binding of its own, even in a browser that holds one; another browser
+  -- cannot finish it.
   let (_, params2, binding2) ← startLogin ctx bindingCookie
   fake.approve params2 "code-2" (claimsFor (nonceOf params2) "boss-sub" "boss@op.test")
-  let otherBrowser := some s!"taxis_oidc={String.ofList (List.replicate 64 'a')}"
+  let otherBrowser := some s!"__Host-taxis_oidc={String.ofList (List.replicate 64 'a')}"
   out := out ++ [
-    ("the binding cookie is reused", binding2 == binding),
-    ("a callback in another browser is refused", isUnauthorized (← callback params2 "code-2" otherBrowser))]
+    ("a fresh binding cookie for every sign-in", binding2.isSome && binding2 != binding),
+    ("a callback in another browser is refused", isUnauthorized (← callback params2 "code-2" otherBrowser)),
+    ("a callback with the binding under its old name is refused",
+      isUnauthorized (← callback params2 "code-2" (binding2.map (s!"taxis_oidc={·}"))))]
   -- A mix-up: the response says it came from another issuer.
-  let (_, params3, _) ← startLogin ctx bindingCookie
+  let (_, params3, b3) ← startLogin ctx bindingCookie
   fake.approve params3 "code-3" (claimsFor (nonceOf params3) "boss-sub" "boss@op.test")
   out := out ++ [("a response naming another issuer is refused",
-    isUnauthorized (← callback params3 "code-3" bindingCookie [("iss", "https://evil.test")]))]
+    isUnauthorized (← callback params3 "code-3" (ck b3) [("iss", "https://evil.test")]))]
+  -- A provider that says it names itself in responses (RFC 9207) must have.
+  fake.issParam.set true
+  ctx.oidcCache.modify fun m => m.insert "fake" { (m.getD "fake" {}) with discovery := none }
+  let (_, params3b, b3b) ← startLogin ctx bindingCookie
+  fake.approve params3b "code-3b" (claimsFor (nonceOf params3b) "boss-sub" "boss@op.test")
+  let (_, params3c, b3c) ← startLogin ctx bindingCookie
+  fake.approve params3c "code-3c" (claimsFor (nonceOf params3c) "boss-sub" "boss@op.test")
+  out := out ++ [
+    ("a response without iss is refused where the provider promises one",
+      match ← callback params3b "code-3b" (ck b3b) with
+      | .error (.unauthorized m) => mentions m "issuer" | _ => false),
+    ("a response with the right iss is accepted there",
+      respHeader (← callback params3c "code-3c" (ck b3c) [("iss", issuer)]) "Location" == some "/")]
+  fake.issParam.set false
+  ctx.oidcCache.modify fun m => m.insert "fake" { (m.getD "fake" {}) with discovery := none }
   -- An ID token for another sign-in's nonce.
-  let (_, params4, _) ← startLogin ctx bindingCookie
+  let (_, params4, b4) ← startLogin ctx bindingCookie
   fake.approve params4 "code-4" (claimsFor "not-this-one" "boss-sub" "boss@op.test")
   out := out ++ [("an ID token with another nonce is refused",
-    match ← callback params4 "code-4" bindingCookie with
+    match ← callback params4 "code-4" (ck b4) with
     | .error (.unauthorized m) => mentions m "nonce" | _ => false)]
   -- A wrong PKCE verifier: the provider refuses the code.
-  let (_, params4b, _) ← startLogin ctx bindingCookie
+  let (_, params4b, b4b) ← startLogin ctx bindingCookie
   fake.approve (params4b.filter (·.1 != "code_challenge") ++ [("code_challenge", "x")]) "code-4b"
     (claimsFor (nonceOf params4b) "boss-sub" "boss@op.test")
   out := out ++ [("a code bound to another PKCE challenge is refused",
-    isUnauthorized (← callback params4b "code-4b" bindingCookie))]
+    isUnauthorized (← callback params4b "code-4b" (ck b4b)))]
   -- The provider rotates to a key taxis has not seen: fetched again, once, and accepted.
   fake.rotated.set true
   ctx.oidcCache.modify fun m => m.insert "fake" { (m.getD "fake" {}) with keysAt := now - 3600 }
   let fetchesBefore ← fake.jwksFetches.get
-  let (_, params5, _) ← startLogin ctx bindingCookie
+  let (_, params5, b5) ← startLogin ctx bindingCookie
   fake.approve params5 "code-5" (claimsFor (nonceOf params5) "new-sub" "new@op.test")
-  let rotated ← callback params5 "code-5" bindingCookie
+  let rotated ← callback params5 "code-5" (ck b5)
   out := out ++ [
     ("a rotated-in key is fetched and accepted", respHeader rotated "Location" == some "/"),
     ("the key set was fetched once for it", (← fake.jwksFetches.get) == fetchesBefore + 1),
     ("a non-admin email is not made admin",
       match ← ctx.withDb (getActorByEmail · "new@op.test") with | some a => !a.admin | none => false)]
-  -- Linking from a signed-in session keeps the session and links to that actor.
+  -- Linking: a POST from the tracker's own pages, by the browser session — never by an API token.
   let gh ← ctx.withDb (createActor · { email := "gh@op.test", displayName := "GH", githubId := some "7" })
-  let (linkStart, params6, _) ← startLogin ctx bindingCookie [("link", "1")] (some gh)
+  let ghSession ← randomToken
+  ctx.withDb (Db.createSession · ghSession gh.id sessionTtl)
+  let ghPat := "issues_pat_ghsecret"
+  let _ ← ctx.withDb (createToken · gh.id "cli" (Crypto.sha256Hex ghPat) "issues_pat_g")
+  let ghCookie := s!"issues_session={ghSession}"
+  let sameSite := ("sec-fetch-site", "same-origin")
+  -- As the server sees it: the actor resolved from the request's credentials first.
+  let run (method : Std.Http.Method) (segments : List String) (hdrs : List (String × String))
+      (query : List (String × String) := []) : IO (Except ApiError ApiResponse) := do
+    let req ← resolveActor ctx { method, segments, query := (query.lookup ·), body := "",
+                                 header := (hdrs.lookup ·) }
+    (dispatch ctx req).run
+  let startLink (hdrs : List (String × String)) := do
+    let r ← run .post ["auth", "oidc", "fake", "link"] hdrs
+    let params := match r with
+      | .ok resp => match resp.body.getObjValAs? String "url" with
+        | .ok u => parseQuery ((u.splitOn "?")[1]?.getD "")
+        | .error _ => []
+      | .error _ => []
+    pure (r, params, cookieValue (respHeader r "Set-Cookie"))
+  let withSession (session : String) (b : Option String) :=
+    b.map (s!"issues_session={session}; __Host-taxis_oidc={·}")
+  let (linkStart, params6, b6) ← startLink [("cookie", ghCookie), sameSite]
   fake.approve params6 "code-6" (claimsFor (nonceOf params6) "gh-pyle-sub" "someone@op.test")
-  let linked ← callback params6 "code-6" bindingCookie
-  let (anonLink, _, _) ← startLogin ctx bindingCookie [("link", "1")]
+  let linked ← callback params6 "code-6" (withSession ghSession b6)
+  let refused (r : Except ApiError ApiResponse) := match r with | .error _ => true | .ok _ => false
+  let isForbidden (r : Except ApiError ApiResponse) := match r with
+    | .error (.forbidden _) => true | _ => false
   out := out ++ [
-    ("linking starts like a sign-in", (respHeader linkStart "Location").isSome),
+    ("linking answers the provider's URL",
+      (params6.lookup "state").isSome && (respHeader linkStart "Set-Cookie").isSome),
+    ("linking makes the provider ask the person to sign in again", params6.lookup "prompt" == some "login"),
     ("linking keeps the session",
       respHeader linked "Location" == some "/" && respHeader linked "Set-Cookie" == none),
     ("the identity is linked to the signed-in actor",
       ((← ctx.withDb (getIdentity · issuer "gh-pyle-sub")).map (·.actorId)) == some gh.id),
-    ("linking needs a session", isUnauthorized anonLink),
+    ("a link started with a Bearer API token is refused",
+      isUnauthorized (← run .post ["auth", "oidc", "fake", "link"]
+        [("authorization", s!"Bearer {ghPat}"), sameSite])),
+    ("… even from the tracker's own origin",
+      isUnauthorized (← run .post ["auth", "oidc", "fake", "link"]
+        [("authorization", s!"Bearer {ghPat}"), ("origin", "https://taxis.test")])),
+    ("linking needs a session", isUnauthorized (← run .post ["auth", "oidc", "fake", "link"] [sameSite])),
+    ("a link started from another site is refused",
+      isForbidden (← run .post ["auth", "oidc", "fake", "link"]
+        [("cookie", ghCookie), ("sec-fetch-site", "cross-site")])),
+    ("a link with a foreign Origin is refused",
+      isForbidden (← run .post ["auth", "oidc", "fake", "link"]
+        [("cookie", ghCookie), ("origin", "https://evil.test")])),
+    ("a link saying nothing of where it comes from is refused",
+      isForbidden (← run .post ["auth", "oidc", "fake", "link"] [("cookie", ghCookie)])),
+    ("a link from the tracker's Origin is accepted",
+      !refused (← run .post ["auth", "oidc", "fake", "link"]
+        [("cookie", ghCookie), ("origin", "https://taxis.test")])),
+    ("GET login?link=1 links nothing",
+      match ← run .get ["auth", "oidc", "fake", "login"] [("cookie", ghCookie)] [("link", "1")] with
+      | .error (.badRequest _) => true | _ => false)]
+  -- The callback of a link is honoured only while the browser is still signed in as that actor.
+  let bossSession := (cookieValue (respHeader cb "Set-Cookie")).getD ""
+  let (_, params7, b7) ← startLink [("cookie", ghCookie), sameSite]
+  fake.approve params7 "code-7" (claimsFor (nonceOf params7) "gh-second-sub" "x@op.test")
+  let (_, params8, b8) ← startLink [("cookie", ghCookie), sameSite]
+  fake.approve params8 "code-8" (claimsFor (nonceOf params8) "gh-second-sub" "x@op.test")
+  out := out ++ [
+    ("a link's callback without the session is refused", isUnauthorized (← callback params7 "code-7" (ck b7))),
+    ("a link's callback signed in as someone else is refused",
+      isUnauthorized (← callback params8 "code-8" (withSession bossSession b8))),
+    ("and links nothing", (← ctx.withDb (getIdentity · issuer "gh-second-sub")).isNone)]
+  -- An actor sees their own identities, and may unlink them; no one else may.
+  let mine (session : String) := do
+    match ← run .get ["me", "identities"] [("cookie", s!"issues_session={session}")] with
+    | .ok r => pure r.body.compress
+    | .error _ => pure ""
+  let ghIds ← mine ghSession
+  let unlink (session : String) := run .delete ["me", "identities"]
+    [("cookie", s!"issues_session={session}")] [("issuer", issuer), ("subject", "gh-pyle-sub")]
+  let byOther ← unlink bossSession
+  let byOwner ← unlink ghSession
+  out := out ++ [
+    ("an actor lists their own identities, issuer and subject included",
+      mentions ghIds "gh-pyle-sub" && mentions ghIds issuer),
+    ("and no one else's", !mentions (← mine bossSession) "gh-pyle-sub"),
+    ("listing needs a sign-in", isUnauthorized (← run .get ["me", "identities"] [])),
+    ("another actor cannot unlink it", match byOther with | .error (.notFound _) => true | _ => false),
+    ("the actor can", !refused byOwner && (← ctx.withDb (getIdentity · issuer "gh-pyle-sub")).isNone)]
+  -- A provider that cannot be reached: nothing recorded, and not asked again at once.
+  let calls ← IO.mkRef 0
+  let ctxCounted := { ctx with http := fun m u h b => do calls.modify (· + 1); fake.http m u h b }
+  let downLogin := do
+    let r ← (dispatch ctxCounted { method := .get, segments := ["auth", "oidc", "down", "login"],
+                                   query := fun _ => none, body := "" }).run
+    pure (match r with | .error (.server _) => true | _ => false)
+  let firstDown ← downLogin
+  let secondDown ← downLogin
+  let pendingDown ← ctx.withDb fun db => do
+    (← db query!"SELECT COUNT(*) FROM oidc_logins WHERE provider = 'down'" as Int64).toArray
+  out := out ++ [
+    ("a provider whose discovery fails is a server error", firstDown && secondDown),
+    ("its failure is remembered rather than asked again", (← calls.get) == 1),
+    ("and no sign-in is recorded for it", pendingDown == #[0]),
     ("an unknown provider is a 404",
       match ← runGet ctx ["auth", "oidc", "nope", "login"] [] none with
       | .error (.notFound _) => true | _ => false),
@@ -1678,7 +1912,7 @@ def main : IO Unit := do
   for (name, ok) in ← actorPrivacyChecks do check name ok
 
   IO.println "OpenID Connect"
-  for (name, ok) in idTokenChecks ++ jwksChecks ++ discoveryChecks ++ oidcMiscChecks do check name ok
+  for (name, ok) in idTokenChecks ++ malformedChecks ++ outboundChecks ++ jwksChecks ++ discoveryChecks ++ oidcMiscChecks do check name ok
   for (name, ok) in ← oidcDbChecks do check name ok
   for (name, ok) in ← oidcEndToEndChecks do check name ok
 

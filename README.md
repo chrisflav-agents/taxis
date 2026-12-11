@@ -242,11 +242,14 @@ authorization endpoint with the authorization-code flow, **PKCE** (`S256`), a `s
 and exchanges the code at the token endpoint (`client_secret_basic`, or `client_secret_post` where
 that is all the provider takes, or no secret for a public client). The **ID token** is verified
 against the provider's JWKS — `RS256` or `ES256`; `alg: none` and HMAC algorithms are refused — and
-must carry the configured issuer, this client in `aud` (and `azp`), a current `exp`/`iat` (60 s of
-leeway) and the sign-in's nonce. The JWKS is cached and fetched again when a token names a key it
+must carry the configured issuer, this client in `aud` (and `azp`), a current `exp`/`iat`/`nbf`
+(60 s of leeway) and the sign-in's nonce. A provider whose discovery document sets
+`authorization_response_iss_parameter_supported` must name itself in its response (RFC 9207). The JWKS is cached and fetched again when a token names a key it
 does not hold. The `state` is single-use, expires after ten minutes, and is honoured only in the
-browser that started the sign-in (a `taxis_oidc` cookie). If the ID token carries no email, the
-userinfo endpoint is asked, when the provider has one.
+browser that started the sign-in (a fresh `__Host-taxis_oidc` cookie per sign-in; `taxis_oidc` on
+plain-http development setups). If the ID token carries no email, the userinfo endpoint is asked,
+when the provider has one. Requests to the provider are https only, redirects included (plain http
+only to a provider on localhost), and bounded to 10 s and 1 MiB.
 
 ### pyle
 
@@ -309,9 +312,14 @@ An actor is linked to a provider account by the provider's stable pair **(issuer
 4. otherwise a new actor is created.
 
 A signed-in person can also link another provider account to themselves from the account menu
-(**Link <label> account**, i.e. `/auth/oidc/<name>/login?link=1`). Administrators see an actor's
-linked identities, and can unlink one, under **Admin → Actors → Sign-ins** (`GET` and `DELETE
-/api/actors/:id/identities`); nobody else ever sees a subject. `auth.adminEmails` grants admin on a
+(**Link <label> account**, i.e. `POST /auth/oidc/<name>/link`, which answers the provider URL to go
+to). A link is a lasting way into the account, so it takes the browser session (an API token is
+refused), must come from the tracker's own pages (`Sec-Fetch-Site`/`Origin`), makes the provider ask
+for a fresh sign-in (`prompt=login`), and is completed only while the browser is still signed in as
+that actor. Everyone sees their own linked identities in the account menu and can unlink them there
+(`GET` and `DELETE /api/me/identities`). Administrators see any actor's, and can unlink one, under
+**Admin → Actors → Sign-ins** (`GET` and `DELETE /api/actors/:id/identities`); nobody else ever
+sees a subject. `auth.adminEmails` grants admin on a
 sign-in whose verified email is listed.
 
 ## Sign-in with GitHub
@@ -573,9 +581,11 @@ served at **`/docs`**, backed by the OpenAPI spec at `GET /api/openapi.json`.
 - `GET|POST /issues/:id/comments`, `PATCH|DELETE /comments/:id`
 - `GET|POST /me/tokens`, `DELETE /me/tokens/:id`, `GET|POST /actors/:id/tokens` (admin)
 - `POST /import/github`, `POST /import/gdoc`
+- `GET|DELETE /me/identities` — your own linked OpenID Connect identities; `DELETE` takes
+  `?issuer=…&subject=…`
 - `GET|DELETE /actors/:id/identities` (admin) — linked OpenID Connect identities; `DELETE` takes
   `?issuer=…&subject=…`
-- Auth: `GET /auth/oidc/:name/login` (`?link=1` to link to the signed-in actor),
+- Auth: `GET /auth/oidc/:name/login`, `POST /auth/oidc/:name/link` (link to the signed-in actor),
   `GET /auth/oidc/:name/callback`, `GET /auth/google/login` and `GET /auth/google/callback` (for the
   deprecated `[auth.google]`), `GET /auth/github/login`,
   `GET /auth/github/callback`, `POST /auth/logout`, `POST /auth/dev-login`,

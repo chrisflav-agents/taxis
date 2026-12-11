@@ -62,7 +62,7 @@ private def schemas : Json := obj [
     ("description", str ("An actor as the reader may see it. Anonymous readers get only id, displayName \
       and bot. Signed-in readers also get email, groups and admin. githubId is included only for \
       administrators and for the actor themself; linked OpenID Connect identities only through \
-      /actors/{id}/identities, for administrators.")),
+      /me/identities, for the actor themself, and /actors/{id}/identities, for administrators.")),
     ("properties", obj [("id", typ "integer"), ("displayName", typ "string"), ("bot", typ "boolean"),
       ("email", typ "string"), ("groups", arrayOf (typ "integer")), ("admin", typ "boolean"),
       ("githubId", nullable "string")]),
@@ -184,9 +184,12 @@ private def paths : Json := obj [
       ("googleEnabled", typ "boolean"),
       ("githubEnabled", typ "boolean"), ("private", typ "boolean"),
       ("canRead", typ "boolean")]))])]),
-  ("/auth/oidc/{name}/login", obj [("get", operation "Auth" "Start an OpenID Connect sign-in with a configured provider; with link=1, link that provider's account to the signed-in actor instead"
-    [pathParam "name" "Provider name", queryParam "link" "1 to link to the signed-in actor"] none
+  ("/auth/oidc/{name}/login", obj [("get", operation "Auth" "Start an OpenID Connect sign-in with a configured provider"
+    [pathParam "name" "Provider name"] none
     [("302", emptyResp "Redirect to the provider")])]),
+  ("/auth/oidc/{name}/link", obj [("post", operation "Auth" "Start linking that provider's account to the actor of the browser session (not an API token); from the tracker's own pages only. Answers the URL to send the browser to"
+    [pathParam "name" "Provider name"] none
+    [("200", jsonResp "Where to go" (schemaObj [("url", typ "string")]))])]),
   ("/auth/oidc/{name}/callback", obj [("get", operation "Auth" "OpenID Connect redirect URI"
     [pathParam "name" "Provider name", queryParam "code" "Authorization code", queryParam "state" "State of the sign-in"] none
     [("302", emptyResp "Redirect with session cookie")])]),
@@ -291,6 +294,10 @@ private def paths : Json := obj [
       (some (jsonBody (schemaObj [("name", typ "string")]))) [("201", jsonResp "Created" (ref "ApiTokenCreated"))])]),
   ("/me/tokens/{id}", obj [("delete", operation "Auth" "Revoke one of your API tokens" [idParam] none [("200", jsonResp "Deleted" (ref "Deleted"))])]),
 
+  ("/me/identities", obj [
+    ("get", operation "Auth" "List your own linked OpenID Connect identities" [] none [("200", jsonResp "Identities" (arrayOf (ref "Identity")))]),
+    ("delete", operation "Auth" "Unlink one of your own OpenID Connect identities"
+      [queryParam "issuer" "Issuer", queryParam "subject" "Subject"] none [("200", emptyResp "Unlinked")])]),
   ("/actors/{id}/identities", obj [
     ("get", operation "Auth" "List an actor's linked OpenID Connect identities (admin only)" [idParam] none [("200", jsonResp "Identities" (arrayOf (ref "Identity")))]),
     ("delete", operation "Auth" "Unlink one of an actor's OpenID Connect identities (admin only)"

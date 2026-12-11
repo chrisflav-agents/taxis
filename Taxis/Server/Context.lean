@@ -25,6 +25,9 @@ abbrev HttpJson :=
 structure OidcCacheEntry where
   /-- The discovery document, and when it was fetched (seconds since the epoch). -/
   discovery : Option (Oidc.Discovery × Int) := none
+  /-- The last failure to read the discovery document, and when (seconds since the epoch): it is
+      answered from here for a while rather than asked of the provider again on every click. -/
+  discoveryFailure : Option (String × Int) := none
   keys : Array Oidc.Jwk := #[]
   /-- When the keys were fetched (seconds since the epoch); `0` for never. -/
   keysAt : Int := 0
@@ -53,8 +56,9 @@ structure AppContext where
       by name per request. -/
   readGroupIds : Array GroupId := #[]
   /-- How the server makes its own requests to OpenID providers. Swapped for an in-process fake
-      provider by the test suite. -/
-  http : HttpJson := fun m u h b => Http.requestJson m u h b
+      provider by the test suite. Bounded by `Http.Limits.outbound`: `https` only, redirects
+      included, and a time and size limit. -/
+  http : HttpJson := fun m u h b => Http.requestJson m u h b (Http.Limits.outbound u)
   /-- Discovery documents and key sets, by provider name. -/
   oidcCache : IO.Ref (Std.HashMap String OidcCacheEntry)
 
