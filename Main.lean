@@ -39,9 +39,14 @@ def serveMain (args : List String) : IO Unit := do
   let ctx ← AppContext.create config
   IO.println s!"[taxis] listening on http://{config.host}:{config.port} (db: {config.dbPath})"
   IO.println s!"[taxis] configuration: {loaded.path.map (·.toString) |>.getD "environment only (no configuration file)"}"
-  IO.println s!"[taxis] google oauth: {if config.googleConfigured then "configured" else "NOT configured (set auth.google.clientId/clientSecret)"}"
-  IO.println s!"[taxis] github oauth: {if config.githubConfigured then "configured" else "NOT configured (set auth.github.clientId/clientSecret)"}"
-  IO.println s!"[taxis] base url: {config.publicBaseUrl}  (google redirect: {config.publicBaseUrl}/auth/google/callback, github redirect: {config.publicBaseUrl}/auth/github/callback)"
+  IO.println s!"[taxis] base url: {config.publicBaseUrl}"
+  if config.oidcProviders.isEmpty then
+    IO.println "[taxis] openid connect: no providers configured (see [[auth.oidc]])"
+  for p in config.oidcProviders do
+    IO.println s!"[taxis] openid connect: {p.name} ({p.issuer}), redirect URI {config.publicBaseUrl}{p.callbackPath}"
+    if p.legacyGoogle then
+      IO.println "[taxis] [auth.google] is deprecated — it works as an OpenID Connect provider named \"google\"; see the README to move it to [[auth.oidc]]"
+  IO.println s!"[taxis] github oauth: {if config.githubConfigured then s!"configured, redirect URI {config.publicBaseUrl}/auth/github/callback" else "NOT configured (set auth.github.clientId/clientSecret)"}"
   if config.centralPassword.isSome then
     IO.println "[taxis] password login: enabled"
   -- Said at boot, with the membership counted, because the failure this setting has is silent from

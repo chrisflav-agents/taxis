@@ -1,6 +1,7 @@
 import Taxis.Basic
 import Taxis.Server.Router
 import Taxis.Server.Auth
+import Taxis.Server.Oidc
 import Taxis.Server.OpenApi
 import Taxis.Server.Mcp
 import Taxis.Db
@@ -1116,7 +1117,7 @@ def dispatch (ctx : AppContext) (req : Req) : ApiM ApiResponse := do
   if mutating && isAdminResource req.segments && !(req.actor.map (·.admin) |>.getD false) then
     fail (.forbidden "admin privileges required")
   match req.method, req.segments with
-  | .get, ["health"] => ok (Json.mkObj [("status", "ok"), ("version", Taxis.version), ("centralPasswordEnabled", Json.bool ctx.config.centralPassword.isSome), ("googleEnabled", Json.bool ctx.config.googleConfigured), ("githubEnabled", Json.bool ctx.config.githubConfigured), ("private", Json.bool ctx.config.privateMode)])
+  | .get, ["health"] => ok (Json.mkObj [("status", "ok"), ("version", Taxis.version), ("centralPasswordEnabled", Json.bool ctx.config.centralPassword.isSome), ("oidcProviders", oidcProvidersJson ctx.config), ("googleEnabled", Json.bool ctx.config.googleConfigured), ("githubEnabled", Json.bool ctx.config.githubConfigured), ("private", Json.bool ctx.config.privateMode)])
   | .get, ["openapi.json"] => ok OpenApi.spec
   | .get, ["plugins"] => pluginsH
   | .get, ["filestores"] => listFileStoresH
@@ -1127,8 +1128,11 @@ def dispatch (ctx : AppContext) (req : Req) : ApiM ApiResponse := do
 
   | .get, ["me"] => meH req
   | .get, ["session"] => sessionH ctx req
-  | .get, ["auth", "google", "login"] => googleLoginH ctx
-  | .get, ["auth", "google", "callback"] => googleCallbackH ctx req
+  | .get, ["auth", "oidc", name, "login"] => oidcLoginH ctx req name
+  | .get, ["auth", "oidc", name, "callback"] => oidcCallbackH ctx req name
+  -- `[auth.google]`'s routes, kept so its registered redirect URI goes on working.
+  | .get, ["auth", "google", "login"] => oidcLoginH ctx req "google"
+  | .get, ["auth", "google", "callback"] => oidcCallbackH ctx req "google"
   | .get, ["auth", "github", "login"] => githubLoginH ctx
   | .get, ["auth", "github", "callback"] => githubCallbackH ctx req
   | .post, ["auth", "logout"] => logoutH ctx req
@@ -1198,6 +1202,9 @@ def dispatch (ctx : AppContext) (req : Req) : ApiM ApiResponse := do
   | .get, ["me", "tokens"] => listTokensH ctx req
   | .post, ["me", "tokens"] => createTokenH ctx req
   | .delete, ["me", "tokens", id] => deleteTokenH ctx (← Req.parseId id) req
+
+  | .get, ["actors", id, "identities"] => listIdentitiesH ctx (← Req.parseId id) req
+  | .delete, ["actors", id, "identities"] => unlinkIdentityH ctx (← Req.parseId id) req
 
   | .get, ["actors", id, "tokens"] => listActorTokensH ctx (← Req.parseId id) req
   | .post, ["actors", id, "tokens"] => createActorTokenH ctx (← Req.parseId id) req

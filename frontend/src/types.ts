@@ -22,7 +22,6 @@ export interface Actor {
   email: string;
   displayName: string;
   groups: number[];
-  googleSub: string | null;
   githubId: string | null;
   admin: boolean;
   bot: boolean;
@@ -38,8 +37,26 @@ export interface PublicActor {
   email?: string;
   groups?: number[];
   admin?: boolean;
-  googleSub?: string | null;
   githubId?: string | null;
+}
+
+/** A configured OpenID Connect provider, as `/session` offers it: a sign-in button. */
+export interface OidcProviderInfo {
+  name: string;
+  label: string;
+  /** Where a sign-in starts; append `?link=1` to link the account to the signed-in actor instead. */
+  loginPath: string;
+}
+
+/** An OpenID Connect identity linked to an actor. Administrators only (`/actors/{id}/identities`). */
+export interface Identity {
+  actorId: number;
+  provider: string;
+  issuer: string;
+  subject: string;
+  email: string | null;
+  createdAt: number;
+  lastUsedAt: number | null;
 }
 
 export interface Artifact {
@@ -262,6 +279,9 @@ export interface GraphData {
 export interface Session {
   actor: Actor | null;
   centralPasswordEnabled: boolean;
+  /** The OpenID Connect providers to offer, Google among them when it is configured. */
+  oidcProviders: OidcProviderInfo[];
+  /** Deprecated: whether one of `oidcProviders` is Google. */
   googleEnabled: boolean;
   githubEnabled: boolean;
   /** Whether the instance is private: nothing is readable without a session. */

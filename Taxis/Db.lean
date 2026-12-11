@@ -13,6 +13,7 @@ import Taxis.Db.Comments
 import Taxis.Db.Events
 import Taxis.Db.Sessions
 import Taxis.Db.Tokens
+import Taxis.Db.Identities
 
 /-!
 # Database layer

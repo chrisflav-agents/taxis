@@ -21,8 +21,8 @@ taxis is an extensible issue tracker built in Lean 4, with a REST API backend an
 
 ## Concepts
 
-- **Actors** — people or bots; only those with a linked Google account (or an API token) can
-  authenticate. An actor flagged as a **bot** is shown with a 🤖 marker wherever its name appears.
+- **Actors** — people or bots; they authenticate through a linked OpenID Connect account (pyle,
+  Google, …), a linked GitHub account, the shared password, or an API token. An actor flagged as a **bot** is shown with a 🤖 marker wherever its name appears.
 - **Groups** — sets of actors used as a visibility filter. An issue restricted to some groups is
   hidden from everyone outside them, and so is everything filed under it: visibility is inherited
   down the parent relation, so an issue is visible only if it and every one of its ancestors is.
@@ -160,7 +160,8 @@ package manifests for the repository graph). They are configured independently o
 A file that fails to parse, holds a setting of the wrong type, or names a port outside 1–65535
 stops startup with the line at fault. A key the server does not recognise is reported on stderr
 and otherwise ignored, so a typo does not pass silently. On startup the server also logs which
-file it read, whether Google/GitHub OAuth are configured, and the redirect URIs it expects.
+file it read, which OpenID Connect providers and whether GitHub OAuth are configured, and the
+redirect URIs it expects.
 
 ### Environment variables
 
@@ -181,8 +182,9 @@ shell or placed in a `.env` file in the working directory; the full order is env
 | `ISSUES_DEV_LOGIN` | `auth.devLogin` | Enables `POST /api/auth/dev-login` for local use |
 | `ISSUES_PRIVATE` | `auth.private` | Private mode: reads require a session too, not just writes |
 | `ISSUES_READ_GROUPS` | `auth.readGroups` | Groups that may read a private instance — comma-separated in the variable, a list in the file |
-| `ISSUES_GOOGLE_CLIENT_ID` | `auth.google.clientId` | Google OAuth client id; when set, mutations require auth |
-| `ISSUES_GOOGLE_CLIENT_SECRET` | `auth.google.clientSecret` | Google OAuth client secret |
+| `ISSUES_OIDC` | `[[auth.oidc]]` | OpenID Connect providers — a JSON array in the variable (see [Sign-in with OpenID Connect](#sign-in-with-openid-connect-pyle-google-)) |
+| `ISSUES_GOOGLE_CLIENT_ID` | `auth.google.clientId` | Deprecated: Google client id, read as an OpenID Connect provider named `google` |
+| `ISSUES_GOOGLE_CLIENT_SECRET` | `auth.google.clientSecret` | Deprecated: its client secret |
 | `ISSUES_GITHUB_CLIENT_ID` | `auth.github.clientId` | GitHub OAuth App client id; when set, mutations require auth |
 | `ISSUES_GITHUB_CLIENT_SECRET` | `auth.github.clientSecret` | GitHub OAuth App client secret |
 | `ISSUES_GITHUB_TOKEN` | `github.token` | Token for GitHub API calls (import, CI checks) — unrelated to the OAuth App above |
@@ -196,55 +198,121 @@ A blank value counts as unset, so `ISSUES_GOOGLE_CLIENT_ID=` leaves Google OAuth
 configuring it with an empty id — which is what makes the `${VAR:-}` placeholders in
 `docker/docker-compose.yaml` safe to leave empty.
 
-When neither Google nor GitHub OAuth is configured the API is open (single-user/local mode); when
+When neither an OpenID Connect provider nor GitHub OAuth is configured the API is open (single-user/local mode); when
 either is, write operations require an authenticated session, and managing actors, groups, and
 labels (plus running imports) additionally requires an **admin** actor.
 
 What a reader sees of *other* actors — from `GET /api/actors`, `GET /api/actors/:id`, an issue's
 `assignedActors` and the MCP tool `taxis_list_actors` — depends on who is asking. Anonymous
 readers of a public instance get only each actor's `id`, `displayName` and `bot` flag: enough to
-name assignees and authors, never an email, a linked Google/GitHub id or group membership.
+name assignees and authors, never an email, a linked provider account or group membership.
 Signed-in actors also see `email`, `groups` and `admin` (assignment pickers and `taxis actor list`
-address people by email). The linked `googleSub` and `githubId` are shown only to administrators
-and to the actor themself.
+address people by email). The linked `githubId` is shown only to administrators and to the actor
+themself, and linked OpenID Connect identities (their issuer and subject) only to administrators.
 
-## Sign-in with Google
+## Sign-in with OpenID Connect (pyle, Google, …)
 
-1. In the [Google Cloud Console](https://console.cloud.google.com/) create an **OAuth 2.0 Client
-   ID** (application type "Web application").
-2. Add an **Authorized redirect URI** of `<baseUrl>/auth/google/callback` (e.g.
-   `http://localhost:8080/auth/google/callback` for local use, or your public URL in production).
-3. Put the client credentials and your public URL in `config.toml`, then run `lake exe taxis`:
+taxis signs people in with any OpenID Connect provider, and with several at once: one
+`[[auth.oidc]]` table per provider. Each gets a **Sign in with <label>** button.
 
-   ```toml
-   baseUrl = "https://issues.example.com"
+```toml
+baseUrl = "https://issues.example.com"
 
-   [auth]
-   adminEmails = ["you@example.com"]
+[auth]
+adminEmails = ["you@example.com"]
 
-   [auth.google]
-   clientId = "…"
-   clientSecret = "…"
-   ```
+[[auth.oidc]]
+name = "pyle"                              # in the routes: /auth/oidc/pyle/login, …/callback
+label = "pyle"                             # the button says "Sign in with pyle"
+issuer = "https://auth.example.org"        # exactly as the provider's discovery document has it
+clientId = "taxis"
+clientSecret = "…"                         # leave out for a public client (PKCE only)
+scopes = ["openid", "email", "profile"]    # the default
+linkVerifiedEmail = false                  # see "Connecting an account to an actor" below
+# prompt = "select_account"                # optional, passed to the authorization endpoint
+```
 
-   The matching environment variables (`ISSUES_GOOGLE_CLIENT_ID`, `ISSUES_GOOGLE_CLIENT_SECRET`,
-   `ISSUES_BASE_URL`, `ISSUES_ADMIN_EMAILS`) do the same thing.
+The redirect URI to register with the provider is `<baseUrl>/auth/oidc/<name>/callback`; the server
+prints it for each provider at startup. As an environment variable, `ISSUES_OIDC` holds the same
+entries as a JSON array (`[{"name": "pyle", "issuer": "…", "clientId": "…"}]`), and replaces the
+file's when set.
 
-4. Click **Sign in with Google**. On the first login the server bootstraps admin for any email
-   listed in `auth.adminEmails`.
+What the server does: it reads `<issuer>/.well-known/openid-configuration`, sends the browser to the
+authorization endpoint with the authorization-code flow, **PKCE** (`S256`), a `state` and a `nonce`,
+and exchanges the code at the token endpoint (`client_secret_basic`, or `client_secret_post` where
+that is all the provider takes, or no secret for a public client). The **ID token** is verified
+against the provider's JWKS — `RS256` or `ES256`; `alg: none` and HMAC algorithms are refused — and
+must carry the configured issuer, this client in `aud` (and `azp`), a current `exp`/`iat` (60 s of
+leeway) and the sign-in's nonce. The JWKS is cached and fetched again when a token names a key it
+does not hold. The `state` is single-use, expires after ten minutes, and is honoured only in the
+browser that started the sign-in (a `taxis_oidc` cookie). If the ID token carries no email, the
+userinfo endpoint is asked, when the provider has one.
 
-### Connecting a Google account to an actor
+### pyle
 
-On login the server resolves the Google identity to an actor in this order:
+[pyle](https://github.com/chrisflav/pyle) requires PKCE for every client, which taxis always sends.
+Register taxis there with the `email` scope, which pyle does not grant by default and taxis needs
+(every actor has an address):
 
-1. by the Google subject id (`google_sub`) if this account has logged in before;
-2. otherwise by **email** — a pre-existing actor with the same email is *linked* (its `google_sub`
-   is filled in);
-3. otherwise a new actor is created.
+```sh
+pyle client add taxis --name Taxis --redirect https://issues.example.com/auth/oidc/pyle/callback \
+  --scope openid --scope profile --scope email
+```
 
-So to connect a Google account to an actor you created in advance, just set that actor's **email**
-to the Google account's email; their first sign-in links the two automatically. Only actors with a
-linked Google account can authenticate.
+and configure the `[[auth.oidc]]` entry above with `issuer = "https://<pyle host>"` and the client
+secret `client add` printed. pyle signs ID tokens with ES256 unless the client was registered with
+`--rs256`; taxis verifies either. pyle marks every address verified (only its administrators set
+them), so `linkVerifiedEmail = true` is safe for it if you want existing taxis actors to be matched
+by address on their first pyle sign-in.
+
+### Google
+
+Google is an OpenID Connect provider like any other:
+
+```toml
+[[auth.oidc]]
+name = "google"
+label = "Google"
+issuer = "https://accounts.google.com"
+clientId = "…"
+clientSecret = "…"
+linkVerifiedEmail = true
+prompt = "select_account"
+```
+
+In the [Google Cloud Console](https://console.cloud.google.com/) create an **OAuth 2.0 Client ID**
+("Web application") with the redirect URI `<baseUrl>/auth/oidc/google/callback`.
+
+**`[auth.google]` is deprecated** but still works: `[auth.google] clientId/clientSecret` (or
+`ISSUES_GOOGLE_CLIENT_ID`/`ISSUES_GOOGLE_CLIENT_SECRET`) is read as exactly the entry above, except
+that it keeps the old redirect URI `<baseUrl>/auth/google/callback` (and `/auth/google/login`), so
+an existing Google client registration needs no change. Setting both `[auth.google]` and an
+`[[auth.oidc]]` entry named `google` stops startup, as does `[auth.google]` with only one of the
+two credentials. To move over, replace `[auth.google]` with the `[[auth.oidc]]` entry and add the
+new redirect URI at Google.
+
+Google sign-ins from before this version keep working: the server copies every Google account
+linked to an actor (the old `actors.google_sub`) into an identity `(https://accounts.google.com,
+sub)` the first time it starts, and that is exactly what Google's ID tokens carry.
+
+### Connecting an account to an actor
+
+An actor is linked to a provider account by the provider's stable pair **(issuer, sub)**, in the
+`actor_identities` table; one actor may have several. On sign-in:
+
+1. an `(issuer, sub)` that signed in before signs in as the same actor, whatever its email says now;
+2. otherwise the provider's email must be marked verified (`email_verified: true`) — an unverified
+   or missing address signs nobody in;
+3. if an actor with that email exists, the account is linked to it **only if the provider has
+   `linkVerifiedEmail = true`**; otherwise sign-in is refused, since the address belongs to an actor
+   who has not shown they are this person;
+4. otherwise a new actor is created.
+
+A signed-in person can also link another provider account to themselves from the account menu
+(**Link <label> account**, i.e. `/auth/oidc/<name>/login?link=1`). Administrators see an actor's
+linked identities, and can unlink one, under **Admin → Actors → Sign-ins** (`GET` and `DELETE
+/api/actors/:id/identities`); nobody else ever sees a subject. `auth.adminEmails` grants admin on a
+sign-in whose verified email is listed.
 
 ## Sign-in with GitHub
 
@@ -275,18 +343,19 @@ Login requests the `read:user user:email` scopes. If the account's primary email
 server falls back to `GET /user/emails` and uses the verified primary address from there instead —
 either way, sign-in needs *some* verified email on the GitHub account.
 
-### Connecting a GitHub account to an actor
+GitHub's OAuth is not OpenID Connect (it issues no ID token), so it stays a sign-in method of its
+own. An account that signs in with GitHub can link an OpenID Connect provider from the account
+menu, which is the way off GitHub sign-in should it be retired.
 
-Same resolution order as Google, using the GitHub account's numeric user id instead of a Google
-subject id:
+### Connecting a GitHub account to an actor
 
 1. by the linked GitHub user id (`github_id`) if this account has logged in before;
 2. otherwise by **email** — a pre-existing actor with the same email is *linked* (its `github_id`
    is filled in);
 3. otherwise a new actor is created.
 
-Google and GitHub sign-in can be enabled at the same time; an actor may have both a `googleSub` and
-a `githubId` linked (independently, via matching email on each provider's first login).
+OpenID Connect providers and GitHub can be enabled at the same time; an actor may have OpenID
+Connect identities and a `githubId` linked.
 
 ## Private mode
 
@@ -504,10 +573,15 @@ served at **`/docs`**, backed by the OpenAPI spec at `GET /api/openapi.json`.
 - `GET|POST /issues/:id/comments`, `PATCH|DELETE /comments/:id`
 - `GET|POST /me/tokens`, `DELETE /me/tokens/:id`, `GET|POST /actors/:id/tokens` (admin)
 - `POST /import/github`, `POST /import/gdoc`
-- Auth: `GET /auth/google/login`, `GET /auth/google/callback`, `GET /auth/github/login`,
+- `GET|DELETE /actors/:id/identities` (admin) — linked OpenID Connect identities; `DELETE` takes
+  `?issuer=…&subject=…`
+- Auth: `GET /auth/oidc/:name/login` (`?link=1` to link to the signed-in actor),
+  `GET /auth/oidc/:name/callback`, `GET /auth/google/login` and `GET /auth/google/callback` (for the
+  deprecated `[auth.google]`), `GET /auth/github/login`,
   `GET /auth/github/callback`, `POST /auth/logout`, `POST /auth/dev-login`,
   `POST /auth/password-login`, `GET /me`, `GET /session` (the current actor — `null` when signed
-  out — plus which sign-in methods are configured; one request for what the top bar needs)
+  out — plus which sign-in methods are configured, `oidcProviders` among them as
+  `{name, label, loginPath}`; one request for what the top bar needs)
 
 ## Command-line client
 

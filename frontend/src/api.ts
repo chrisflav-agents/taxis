@@ -2,6 +2,8 @@ import type {
   Actor,
   ApiToken,
   ApiTokenCreated,
+  Identity,
+  OidcProviderInfo,
   Check,
   Comment,
   Event,
@@ -205,8 +207,10 @@ const refreshed = (prefix: string) => <T,>(result: T): T => {
 };
 
 export const api = {
-  googleLoginUrl: BASE + "/auth/google/login",
   githubLoginUrl: BASE + "/auth/github/login",
+  /** Where a sign-in with an OpenID Connect provider starts — under `/api`, like the GitHub one, so
+      the development server's proxy carries it. */
+  oidcLoginUrl: (p: OidcProviderInfo, link = false) => BASE + p.loginPath + (link ? "?link=1" : ""),
 
   me: () => req<Actor>("/me"),
   /** Who's signed in and which sign-in methods exist, in one request. Succeeds signed out, with a
@@ -323,6 +327,12 @@ export const api = {
   deleteToken: (id: number) => req<unknown>(`/me/tokens/${id}`, { method: "DELETE" }),
 
   // Admin: manage another actor's tokens (e.g. mint a token for a bot).
+  listIdentities: (actorId: number) => req<Identity[]>(`/actors/${actorId}/identities`),
+  unlinkIdentity: (actorId: number, issuer: string, subject: string) =>
+    req<{ ok: boolean }>(
+      `/actors/${actorId}/identities?issuer=${encodeURIComponent(issuer)}&subject=${encodeURIComponent(subject)}`,
+      { method: "DELETE" },
+    ),
   listActorTokens: (actorId: number) => req<ApiToken[]>(`/actors/${actorId}/tokens`),
   createActorToken: (actorId: number, name: string) =>
     req<ApiTokenCreated>(`/actors/${actorId}/tokens`, { method: "POST", body: JSON.stringify({ name }) }),

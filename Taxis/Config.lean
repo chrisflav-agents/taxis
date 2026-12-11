@@ -26,6 +26,43 @@ open Lean
 
 namespace Taxis
 
+/-- An OpenID Connect provider people may sign in with: one `[[auth.oidc]]` table (or entry of the
+    `ISSUES_OIDC` JSON array), or the provider `[auth.google]` stands for. -/
+structure OidcProvider where
+  /-- Short name, in the routes: `/auth/oidc/<name>/login` and `/auth/oidc/<name>/callback`.
+      Lower-case letters, digits, `-` and `_`. -/
+  name : String
+  /-- What the sign-in button says after "Sign in with". -/
+  label : String
+  /-- The issuer identifier, exactly as the provider's discovery document and ID tokens spell it. -/
+  issuer : String
+  clientId : String
+  /-- `none` for a public client, which authenticates with PKCE alone. -/
+  clientSecret : Option String := none
+  scopes : Array String := #["openid", "email", "profile"]
+  /-- Whether a first sign-in may attach to an existing actor whose email matches the provider's
+      *verified* email (`email_verified: true`). Off, a first sign-in whose email already belongs to
+      an actor is refused rather than given a second actor, which `actors.email` could not hold
+      anyway. -/
+  linkVerifiedEmail : Bool := false
+  /-- A `prompt` to send to the authorization endpoint, e.g. `select_account`. -/
+  prompt : Option String := none
+  /-- Set on the provider `[auth.google]` is turned into, whose redirect URI stays
+      `<baseUrl>/auth/google/callback` so that existing Google client registrations keep working. -/
+  legacyGoogle : Bool := false
+deriving Inhabited, Repr
+
+/-- Google's issuer. -/
+def googleIssuer : String := "https://accounts.google.com"
+
+/-- The path of a provider's redirect URI, below the base URL. -/
+def OidcProvider.callbackPath (p : OidcProvider) : String :=
+  if p.legacyGoogle then "/auth/google/callback" else s!"/auth/oidc/{p.name}/callback"
+
+/-- The path that starts a sign-in with this provider. -/
+def OidcProvider.loginPath (p : OidcProvider) : String :=
+  if p.legacyGoogle then "/auth/google/login" else s!"/auth/oidc/{p.name}/login"
+
 /-- Runtime configuration. -/
 structure Config where
   port : UInt16 := 8080
@@ -35,8 +72,8 @@ structure Config where
   frontendDir : System.FilePath := "frontend/dist"
   /-- Public base URL the server is reachable at (used to build the OAuth redirect URI). -/
   publicBaseUrl : String := "http://localhost:8080"
-  googleClientId : Option String := none
-  googleClientSecret : Option String := none
+  /-- OpenID Connect providers, `[[auth.oidc]]`, with `[auth.google]` folded in as one more. -/
+  oidcProviders : Array OidcProvider := #[]
   /-- GitHub OAuth App credentials, for "Sign in with GitHub". Distinct from `githubToken` below,
       which is a personal-access token used for GitHub *API calls*, not login. -/
   githubClientId : Option String := none
@@ -75,19 +112,24 @@ structure Config where
   verbose : Bool := false
 deriving Inhabited
 
-/-- Whether Google sign-in is actually usable.
+/-- Whether GitHub sign-in is actually usable.
 
     A client id without its secret is a sign-in method only in the sense that there is a button:
-    the consent screen appears, and the token exchange that follows it fails with "Google OAuth is
+    the consent screen appears, and the token exchange that follows it fails with "GitHub OAuth is
     not configured". Asking for the pair is what keeps "configured" meaning the same thing to the
     startup guard, to the sign-in buttons the frontend draws from `/api/session`, and to the
     handler that has to finish the job. -/
-def Config.googleConfigured (c : Config) : Bool :=
-  c.googleClientId.isSome && c.googleClientSecret.isSome
-
-/-- Whether GitHub sign-in is actually usable. See `Config.googleConfigured`. -/
 def Config.githubConfigured (c : Config) : Bool :=
   c.githubClientId.isSome && c.githubClientSecret.isSome
+
+/-- The configured OpenID Connect provider named `name`. -/
+def Config.oidcProvider? (c : Config) (name : String) : Option OidcProvider :=
+  c.oidcProviders.find? (·.name == name)
+
+/-- Whether Google sign-in is offered, through `[auth.google]` or an `[[auth.oidc]]` entry for
+    Google's issuer. Kept for `/session`'s `googleEnabled`. -/
+def Config.googleConfigured (c : Config) : Bool :=
+  c.oidcProviders.any (·.issuer == googleIssuer)
 
 /-- The configuration this process started with.
 
@@ -282,6 +324,99 @@ private def Sources.fileStores (s : Sources) : IO (Option Json) := do
     | some (.arr xs) => return some (.arr xs)
     | some v => s.bad ["filestores"] "a list of [[filestores]] tables" v.compress
 
+/-- Keys an `[[auth.oidc]]` table may hold. -/
+private def oidcKeys : List String :=
+  ["name", "label", "issuer", "clientId", "clientSecret", "scopes", "linkVerifiedEmail", "prompt"]
+
+private def validOidcName (n : String) : Bool :=
+  !n.isEmpty && n.all fun c => (c.isLower || c.isDigit || c == '-' || c == '_')
+
+/-- Read one OpenID Connect provider entry. `where_` names it in error messages. -/
+def OidcProvider.ofJson (where_ : String) (j : Json) : Except String OidcProvider := do
+  let bad {α} (k want : String) : Except String α := throw s!"{where_}: '{k}' must be {want}"
+  let .obj fields := j | throw s!"{where_}: must be a table"
+  for (k, _) in fields.toArray do
+    unless oidcKeys.contains k do
+      throw s!"{where_}: '{k}' is not a provider setting (known: {", ".intercalate oidcKeys})"
+  let str? (k : String) : Except String (Option String) :=
+    match j.getObjVal? k with
+    | .error _ => pure none
+    | .ok (.str v) => pure (if v.trimAscii.isEmpty then none else some v.trimAscii.toString)
+    | .ok _ => bad k "a string"
+  let req (k : String) : Except String String := do
+    match ← str? k with
+    | some v => pure v
+    | none => throw s!"{where_}: '{k}' is required"
+  let name ← req "name"
+  unless validOidcName name do
+    throw s!"{where_}: name '{name}' may only hold lower-case letters, digits, '-' and '_'"
+  let issuer ← req "issuer"
+  unless issuer.startsWith "https://" || issuer.startsWith "http://localhost" ||
+      issuer.startsWith "http://127.0.0.1" do
+    throw s!"{where_}: issuer must be an https:// URL (plain http only for localhost)"
+  let scopes ← match j.getObjVal? "scopes" with
+    | .error _ => pure #["openid", "email", "profile"]
+    | .ok (.arr xs) => xs.mapM fun | .str v => pure v | _ => bad "scopes" "an array of strings"
+    | .ok (.str v) => pure ((v.splitOn " ").filter (!·.isEmpty)).toArray
+    | .ok _ => bad "scopes" "an array of strings"
+  let scopes := if scopes.contains "openid" then scopes else #["openid"] ++ scopes
+  let linkVerifiedEmail ← match j.getObjVal? "linkVerifiedEmail" with
+    | .error _ => pure false
+    | .ok (.bool b) => pure b
+    | .ok _ => bad "linkVerifiedEmail" "true or false"
+  pure { name, issuer, scopes, linkVerifiedEmail
+         label := (← str? "label").getD name
+         clientId := ← req "clientId"
+         clientSecret := ← str? "clientSecret"
+         prompt := ← str? "prompt" }
+
+/-- The OpenID Connect providers: `ISSUES_OIDC` (a JSON array) or `[[auth.oidc]]`, plus the
+    provider `[auth.google]` (or `ISSUES_GOOGLE_CLIENT_ID`/`_SECRET`) stands for.
+
+    `[auth.google]` is a deprecated spelling of a Google entry. It keeps its redirect URI
+    (`/auth/google/callback`), so a deployment that upgrades changes nothing at Google, and it
+    links a first sign-in to an existing actor by verified email, as the Google login it replaces
+    did. -/
+private def Sources.oidc (s : Sources) : IO (Array OidcProvider) := do
+  let entries : Array (String × Json) ← match ← s.envValue "ISSUES_OIDC" with
+    | some raw =>
+      match Json.parse raw with
+      | .ok (.arr xs) => pure (xs.mapIdx fun i x => (s!"ISSUES_OIDC[{i}]", x))
+      | .ok v => throw <| IO.userError s!"ISSUES_OIDC: must be a JSON array, but is {v.compress}"
+      | .error e => throw <| IO.userError s!"ISSUES_OIDC: is not valid JSON: {e}"
+    | none =>
+      match tomlAt? s.toml ["auth", "oidc"] with
+      | none => pure #[]
+      | some (.arr xs) => pure (xs.mapIdx fun i x => (s!"{s.tomlName}: auth.oidc[{i}]", x))
+      | some v => s.bad ["auth", "oidc"] "a list of [[auth.oidc]] tables" v.compress
+  let mut providers : Array OidcProvider := #[]
+  for (where_, j) in entries do
+    match OidcProvider.ofJson where_ j with
+    | .ok p => providers := providers.push p
+    | .error e => throw <| IO.userError e
+  let googleId ← s.str "ISSUES_GOOGLE_CLIENT_ID" ["auth", "google", "clientId"]
+  let googleSecret ← s.str "ISSUES_GOOGLE_CLIENT_SECRET" ["auth", "google", "clientSecret"]
+  match googleId, googleSecret with
+  | none, none => pure ()
+  | some clientId, some clientSecret =>
+    if providers.any (·.name == "google") then
+      throw <| IO.userError
+        "both [auth.google] and an [[auth.oidc]] entry named \"google\" are configured — \
+         [auth.google] is the deprecated spelling of the same thing; keep one"
+    providers := providers.push {
+      name := "google", label := "Google", issuer := googleIssuer, clientId
+      clientSecret := some clientSecret, linkVerifiedEmail := true
+      prompt := some "select_account", legacyGoogle := true }
+  | _, _ =>
+    throw <| IO.userError
+      "auth.google needs both clientId and clientSecret (ISSUES_GOOGLE_CLIENT_ID and \
+       ISSUES_GOOGLE_CLIENT_SECRET); only one is set"
+  for i in [0:providers.size] do
+    for j in [i+1:providers.size] do
+      if providers[i]!.name == providers[j]!.name then
+        throw <| IO.userError s!"two OpenID Connect providers are named '{providers[i]!.name}'"
+  return providers
+
 /-! ### Loading -/
 
 /-- Every setting the configuration file understands, as a dotted path. -/
@@ -290,7 +425,7 @@ private def knownKeys : List (List String) :=
    ["checkInterval"], ["repoDepsTtl"], ["filestores"],
    ["auth", "password"], ["auth", "adminEmails"], ["auth", "devLogin"],
    ["auth", "private"], ["auth", "readGroups"],
-   ["auth", "google", "clientId"], ["auth", "google", "clientSecret"],
+   ["auth", "google", "clientId"], ["auth", "google", "clientSecret"], ["auth", "oidc"],
    ["auth", "github", "clientId"], ["auth", "github", "clientSecret"],
    ["github", "token"]]
 
@@ -344,8 +479,7 @@ def Config.load (configPath : Option System.FilePath := none)
     dbPath := (← s.str "ISSUES_DB" ["db"]).getD "issues.sqlite"
     frontendDir := (← s.str "ISSUES_FRONTEND_DIR" ["frontendDir"]).getD "frontend/dist"
     publicBaseUrl := (← s.str "ISSUES_BASE_URL" ["baseUrl"]).getD s!"http://localhost:{port}"
-    googleClientId := ← s.str "ISSUES_GOOGLE_CLIENT_ID" ["auth", "google", "clientId"]
-    googleClientSecret := ← s.str "ISSUES_GOOGLE_CLIENT_SECRET" ["auth", "google", "clientSecret"]
+    oidcProviders := ← s.oidc
     githubClientId := ← s.str "ISSUES_GITHUB_CLIENT_ID" ["auth", "github", "clientId"]
     githubClientSecret := ← s.str "ISSUES_GITHUB_CLIENT_SECRET" ["auth", "github", "clientSecret"]
     githubToken := ← s.str "ISSUES_GITHUB_TOKEN" ["github", "token"]
@@ -361,15 +495,16 @@ def Config.load (configPath : Option System.FilePath := none)
   -- A private instance nobody can sign in to is not a locked tracker, it is a broken one: every
   -- route answers 401 and no route can ever change that. Refused here rather than discovered from
   -- the outside, in keeping with the rest of this file — a setting that cannot work stops startup.
-  -- The *pair* on each provider, not just the id: half-configured OAuth is precisely what an
-  -- operator setting this up is likely to have written, and it reaches the consent screen before
-  -- failing, so it would satisfy a guard that only looked for an id while leaving the instance
-  -- exactly as unreachable as no sign-in method at all.
-  if config.privateMode && !config.googleConfigured && !config.githubConfigured
+  -- The *pair* for GitHub, not just the id (an OIDC entry without a client id does not load at
+  -- all): half-configured OAuth is precisely what an operator setting this up is likely to have
+  -- written, and it reaches the consent screen before failing, so it would satisfy a guard that
+  -- only looked for an id while leaving the instance exactly as unreachable as no sign-in method
+  -- at all.
+  if config.privateMode && config.oidcProviders.isEmpty && !config.githubConfigured
       && config.centralPassword.isNone && !config.devLogin then
     throw <| IO.userError
-      "auth.private is set but no sign-in method is configured — set auth.password, \
-       auth.google.clientId *and* clientSecret, or auth.github.clientId *and* clientSecret, or \
+      "auth.private is set but no sign-in method is configured — set auth.password, an \
+       [[auth.oidc]] provider, or auth.github.clientId *and* clientSecret, or \
        nobody (including you) will be able to reach this instance"
   -- `readGroups = []` is a deliberate "no group restriction" and stays legal. `readGroups = [""]`
   -- is an unfilled template variable that would quietly mean the same thing, on the one setting

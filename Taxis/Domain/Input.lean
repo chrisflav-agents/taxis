@@ -18,7 +18,6 @@ structure ActorInput where
   email : String
   displayName : String
   groups : Array GroupId := #[]
-  googleSub : Option String := none
   githubId : Option String := none
   admin : Bool := false
   bot : Bool := false
@@ -29,7 +28,6 @@ instance : FromJson ActorInput where
     email := ← jsonField? j "email"
     displayName := ← jsonField? j "displayName"
     groups := ← jsonFieldD? j "groups" #[]
-    googleSub := ← jsonFieldOpt? j "googleSub"
     githubId := ← jsonFieldOpt? j "githubId"
     admin := ← jsonFieldD? j "admin" false
     bot := ← jsonFieldD? j "bot" false }
@@ -39,7 +37,6 @@ structure ActorUpdate where
   email : Option String := none
   displayName : Option String := none
   groups : Option (Array GroupId) := none
-  googleSub : Option String := none
   githubId : Option String := none
   admin : Option Bool := none
   bot : Option Bool := none

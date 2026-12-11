@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { PageHeader } from "./PageHeader";
 import { PAGE_META } from "../pages";
-import type { Actor, ApiToken, Group } from "../types";
+import type { Actor, ApiToken, Group, Identity } from "../types";
 import { api, paths } from "../api";
 import { EMPTY, REFERENCE_MAX_AGE, useResource } from "../cache";
 import { Modal, ConfirmModal } from "./Modal";
@@ -40,6 +40,7 @@ function ActorsPanel({ groups }: { groups: Group[] }) {
   const [editing, setEditing] = useState<Actor | "new" | null>(null);
   const [deleting, setDeleting] = useState<Actor | null>(null);
   const [tokensFor, setTokensFor] = useState<Actor | null>(null);
+  const [identitiesFor, setIdentitiesFor] = useState<Actor | null>(null);
 
   const groupName = (id: number) => groups.find((g) => g.id === id)?.name ?? `#${id}`;
 
@@ -80,6 +81,7 @@ function ActorsPanel({ groups }: { groups: Group[] }) {
                 <div className="row">
                   <button onClick={() => setEditing(a)}>Edit</button>
                   <button onClick={() => setTokensFor(a)}>Tokens</button>
+                  <button onClick={() => setIdentitiesFor(a)}>Sign-ins</button>
                   <button className="danger" onClick={() => setDeleting(a)}>Delete</button>
                 </div>
               </td>
@@ -113,7 +115,51 @@ function ActorsPanel({ groups }: { groups: Group[] }) {
       {tokensFor && (
         <ActorTokensModal actor={tokensFor} onClose={() => setTokensFor(null)} />
       )}
+      {identitiesFor && (
+        <ActorIdentitiesModal actor={identitiesFor} onClose={() => setIdentitiesFor(null)} />
+      )}
     </div>
+  );
+}
+
+// Admin: the OpenID Connect identities linked to an actor, by provider, with the subject the
+// provider knows them by. Only administrators can see these (the subject is a provider account
+// id); unlinking one stops it from signing in as this actor.
+function ActorIdentitiesModal({ actor, onClose }: { actor: Actor; onClose: () => void }) {
+  const [identities, setIdentities] = useState<Identity[]>([]);
+  const [err, setErr] = useState<string | null>(null);
+  const load = () => api.listIdentities(actor.id).then(setIdentities).catch((e) => setErr(String(e)));
+  useEffect(() => { load(); }, [actor.id]);
+  const when = (t: number | null) => (t ? new Date(t * 1000).toLocaleString() : "—");
+
+  return (
+    <Modal title={`Sign-ins of ${actor.displayName}`} onClose={onClose}>
+      {err && <div className="error small">{err}</div>}
+      {actor.githubId && <p className="small">GitHub account id {actor.githubId}</p>}
+      <table>
+        <thead>
+          <tr><th>Provider</th><th>Subject</th><th>Email</th><th>Last used</th><th /></tr>
+        </thead>
+        <tbody>
+          {identities.map((i) => (
+            <tr key={`${i.issuer} ${i.subject}`}>
+              <td>{i.provider}<div className="faint small">{i.issuer}</div></td>
+              <td className="small"><code>{i.subject}</code></td>
+              <td className="small">{i.email ?? "—"}</td>
+              <td className="small">{when(i.lastUsedAt)}</td>
+              <td className="cell-actions">
+                <button className="danger" onClick={() =>
+                  api.unlinkIdentity(actor.id, i.issuer, i.subject).then(load).catch((e) => setErr(String(e)))
+                }>Unlink</button>
+              </td>
+            </tr>
+          ))}
+          {identities.length === 0 && (
+            <tr><td colSpan={5} className="muted small" style={{ padding: 12 }}>No linked OpenID Connect accounts</td></tr>
+          )}
+        </tbody>
+      </table>
+    </Modal>
   );
 }
 

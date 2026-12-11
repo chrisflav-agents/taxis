@@ -15,7 +15,7 @@ the FTS5 extension.
 namespace Taxis.Db
 
 /-- The schema version this build expects. -/
-def schemaVersion : Int64 := 14
+def schemaVersion : Int64 := 15
 
 /-- The complete DDL, safe to run repeatedly. -/
 def schemaSql : String :=
@@ -26,10 +26,35 @@ def schemaSql : String :=
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     email TEXT NOT NULL UNIQUE,
     display_name TEXT NOT NULL,
-    google_sub TEXT UNIQUE,
     github_id TEXT UNIQUE,
     admin INTEGER NOT NULL DEFAULT 0,
     bot INTEGER NOT NULL DEFAULT 0
+  );
+
+  -- OpenID Connect identities: a provider's stable (issuer, subject) pair, linked to one actor.
+  -- An actor may have several, from one provider or many.
+  CREATE TABLE IF NOT EXISTS actor_identities (
+    issuer TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    actor_id INTEGER NOT NULL REFERENCES actors(id) ON DELETE CASCADE,
+    provider TEXT NOT NULL,
+    email TEXT,
+    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    last_used_at INTEGER,
+    PRIMARY KEY (issuer, subject)
+  );
+  CREATE INDEX IF NOT EXISTS idx_actor_identities_actor ON actor_identities(actor_id);
+
+  -- OpenID Connect sign-ins under way: what the callback for `state` must check, written when the
+  -- browser is sent to the provider and consumed (deleted) when it comes back.
+  CREATE TABLE IF NOT EXISTS oidc_logins (
+    state TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    nonce TEXT NOT NULL,
+    verifier TEXT NOT NULL,
+    binding TEXT NOT NULL,
+    link_actor_id INTEGER REFERENCES actors(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL DEFAULT (unixepoch())
   );
 
   CREATE TABLE IF NOT EXISTS groups (
@@ -238,6 +263,16 @@ def migrate (db : Conn) : IO Unit := do
   -- v14: sorting the issue list by deadline. Created here rather than in `schemaSql` because the
   -- column it indexes is one of the `ALTER`s above.
   try db.exec "CREATE INDEX IF NOT EXISTS idx_issues_deadline ON issues(deadline, id)" catch _ => pure ()
+  -- v15: Google sign-in became one OpenID Connect provider among others. Each linked Google account
+  -- (`actors.google_sub`) becomes the identity (Google's issuer, sub), which is what an ID token
+  -- from Google carries, so everyone who signed in with Google before keeps signing in as the same
+  -- actor. The column is then cleared rather than dropped (SQLite cannot drop a UNIQUE column), so
+  -- this copies each link once: an identity an administrator unlinks later is not resurrected by
+  -- the next start. Fails harmlessly on a database created without the column.
+  try db.exec "INSERT OR IGNORE INTO actor_identities (issuer, subject, actor_id, provider)
+      SELECT 'https://accounts.google.com', google_sub, id, 'google' FROM actors
+      WHERE google_sub IS NOT NULL AND google_sub != '';
+    UPDATE actors SET google_sub = NULL WHERE google_sub IS NOT NULL" catch _ => pure ()
   let rows ← (← db query!"SELECT version FROM schema_version LIMIT 1" as VersionRow).toArray
   if rows.isEmpty then
     db exec!"INSERT INTO schema_version (version) VALUES ({schemaVersion})"

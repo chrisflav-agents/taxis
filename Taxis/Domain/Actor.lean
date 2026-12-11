@@ -3,9 +3,10 @@ import Taxis.Domain.Ids
 /-!
 # Actors and groups
 
-An actor is someone assigned to or responsible for an issue (a human or a bot). Only actors with
-a linked Google (`googleSub`) or GitHub (`githubId`) account can authenticate against the
-backend. A group is a collection of actors used as a visibility/permission filter.
+An actor is someone assigned to or responsible for an issue (a human or a bot). People sign in
+through an OpenID Connect identity linked to their actor (`Identity`, any number per actor), a
+linked GitHub account (`githubId`), the shared password, or — bots — an API token. A group is a
+collection of actors used as a visibility/permission filter.
 -/
 
 open Lean
@@ -25,8 +26,6 @@ structure Actor where
   email : String
   displayName : String
   groups : Array GroupId := #[]
-  /-- Google `sub` claim of the linked account, if any. `none` ⇒ cannot authenticate via Google. -/
-  googleSub : Option String := none
   /-- GitHub user id of the linked account, if any. `none` ⇒ cannot authenticate via GitHub. -/
   githubId : Option String := none
   /-- Administrators may manage actors, groups, labels, and run imports. -/
@@ -43,7 +42,6 @@ instance : FromJson Actor where
     email := ← jsonFieldD? j "email" ""
     displayName := ← jsonField? j "displayName"
     groups := ← jsonFieldD? j "groups" #[]
-    googleSub := ← jsonFieldOpt? j "googleSub"
     githubId := ← jsonFieldOpt? j "githubId"
     admin := ← jsonFieldD? j "admin" false
     bot := ← jsonFieldD? j "bot" false }
@@ -56,8 +54,9 @@ instance : FromJson Actor where
       beyond it: no email, no linked provider accounts, no group membership.
     - A signed-in actor also sees `email`, `groups` and `admin`: assignment pickers and the CLI's
       `actor list` address people by email.
-    - The linked provider ids (`googleSub`, `githubId`) are shown only to administrators and to the
-      actor themself. -/
+    - The linked GitHub id is shown only to administrators and to the actor themself. Linked OpenID
+      Connect identities are not part of an actor record at all; administrators list them with
+      `GET /actors/<id>/identities`. -/
 def Actor.viewFor (reader : Option Actor) (a : Actor) : Json :=
   let pub : List (String × Json) :=
     [("id", toJson a.id), ("displayName", toJson a.displayName), ("bot", toJson a.bot)]
@@ -67,5 +66,21 @@ def Actor.viewFor (reader : Option Actor) (a : Actor) : Json :=
     if r.admin || r.id == a.id then toJson a
     else Json.mkObj (pub ++ [("email", toJson a.email), ("groups", toJson a.groups),
       ("admin", toJson a.admin)])
+
+/-- An OpenID Connect identity linked to an actor: the provider's stable `(issuer, subject)` pair,
+    which is what a sign-in is matched by. Only administrators ever see one (`GET
+    /actors/<id>/identities`): a subject is a provider account id, which the rest of the API keeps
+    to the actor and the administrators as it does `githubId`. -/
+structure Identity where
+  actorId : ActorId
+  /-- The configured provider name it was linked through (`[[auth.oidc]] name`). -/
+  provider : String
+  issuer : String
+  subject : String
+  /-- The address the provider gave at the latest sign-in, if it gave one. -/
+  email : Option String := none
+  createdAt : Timestamp
+  lastUsedAt : Option Timestamp := none
+deriving Repr, Inhabited, ToJson, FromJson
 
 end Taxis

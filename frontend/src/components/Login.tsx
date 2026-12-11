@@ -8,7 +8,7 @@ import { Modal } from "./Modal";
 // have them, the API reference, and signing out. These used to sit in the main nav next to Issues
 // and Graph, which put four destinations you visit occasionally in the same row as the three you
 // move between constantly — and made the bar change width when you signed in.
-function AccountMenu({ me, onChange }: { me: Actor; onChange: () => void }) {
+function AccountMenu({ me, auth, onChange }: { me: Actor; auth: Session | null; onChange: () => void }) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
 
@@ -42,6 +42,11 @@ function AccountMenu({ me, onChange }: { me: Actor; onChange: () => void }) {
             <div className="faint small">{me.email}</div>
           </div>
           <a role="menuitem" href="#/tokens" onClick={() => setOpen(false)}>API tokens</a>
+          {/* Linking another sign-in to this account: how an account that signs in with GitHub or
+              the password gains an OpenID Connect identity, and so a way in once those are gone. */}
+          {(auth?.oidcProviders ?? []).map((p) => (
+            <a key={p.name} role="menuitem" href={api.oidcLoginUrl(p, true)}>Link {p.label} account</a>
+          ))}
           {me.admin && <a role="menuitem" href="#/admin" onClick={() => setOpen(false)}>Admin</a>}
           <a role="menuitem" href="/docs" target="_blank" rel="noreferrer">API reference ↗</a>
           <button role="menuitem" onClick={() => { setOpen(false); api.logout().then(onChange); }}>Sign out</button>
@@ -63,16 +68,18 @@ function SignInButtons({ auth, onChange, primary }: {
   const [showPasswordForm, setShowPasswordForm] = useState(false);
   // On the full-page gate these buttons are the only thing to do, so the first one leads.
   const cls = (first: boolean) => (primary && first ? "primary" : undefined);
-  const google = !!auth?.googleEnabled;
+  const providers = auth?.oidcProviders ?? [];
   const github = !!auth?.githubEnabled;
   const password = !!auth?.centralPasswordEnabled;
 
   return (
     <>
-      {google && <a href={api.googleLoginUrl}><button className={cls(true)}>Sign in with Google</button></a>}
-      {github && <a href={api.githubLoginUrl}><button className={cls(!google)}>Sign in with GitHub</button></a>}
+      {providers.map((p, i) => (
+        <a key={p.name} href={api.oidcLoginUrl(p)}><button className={cls(i === 0)}>Sign in with {p.label}</button></a>
+      ))}
+      {github && <a href={api.githubLoginUrl}><button className={cls(providers.length === 0)}>Sign in with GitHub</button></a>}
       {password && (
-        <button className={cls(!google && !github)} onClick={() => setShowPasswordForm(true)}>
+        <button className={cls(providers.length === 0 && !github)} onClick={() => setShowPasswordForm(true)}>
           Sign in with Password
         </button>
       )}
@@ -89,7 +96,7 @@ function SignInButtons({ auth, onChange, primary }: {
 }
 
 export function LoginBar({ me, auth, onChange }: { me: Actor | null; auth: Session | null; onChange: () => void }) {
-  if (me) return <AccountMenu me={me} onChange={onChange} />;
+  if (me) return <AccountMenu me={me} auth={auth} onChange={onChange} />;
   return (
     <div className="row">
       <SignInButtons auth={auth} onChange={onChange} />
