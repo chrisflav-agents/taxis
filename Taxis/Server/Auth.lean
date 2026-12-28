@@ -93,6 +93,11 @@ def githubStateCookie (state : String) (secure : Bool) : String :=
   s!"{githubStateCookieName secure}={state}; Path=/; HttpOnly; SameSite=Lax; Max-Age={githubStateTtl}" ++
     (if secure then "; Secure" else "")
 
+/-- The `Set-Cookie` value removing a GitHub sign-in's `state` cookie, so a state is used once. -/
+def githubStateClearCookie (secure : Bool) : String :=
+  s!"{githubStateCookieName secure}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0" ++
+    (if secure then "; Secure" else "")
+
 /-- Redirect the user agent to GitHub's consent screen. Refused unless the *secret* is configured
     too: without it the exchange in `githubCallbackH` cannot succeed, and failing here costs a
     round trip where failing there costs a trip through GitHub's consent screen first.
@@ -182,7 +187,8 @@ def githubCallbackH (ctx : AppContext) (req : Req) : ApiM ApiResponse := do
   let token ← liftIO randomToken
   ctx.dbM (fun db => Db.createSession db token actor.id sessionTtl)
   pure { status := .found, body := Json.mkObj [],
-         headers := #[("Location", "/"), ("Set-Cookie", sessionCookie token secure)] }
+         headers := #[("Location", "/"), ("Set-Cookie", sessionCookie token secure),
+                      ("Set-Cookie", githubStateClearCookie secure)] }
 
 /-! ## Sessions -/
 
