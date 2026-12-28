@@ -80,16 +80,34 @@ private def githubApiHeaders (accessToken : String) : Array (String × String) :
   #[("Authorization", s!"Bearer {accessToken}"), ("Accept", "application/vnd.github+json"),
     ("User-Agent", "taxis")]
 
+/-- How long a GitHub sign-in may take from the consent screen back to the callback, in seconds. -/
+def githubStateTtl : Nat := 600
+
+/-- The cookie holding a GitHub sign-in's `state`, which the callback must be handed back. On https
+    it carries the `__Host-` prefix, so a neighbouring subdomain cannot plant one. -/
+def githubStateCookieName (secure : Bool) : String :=
+  if secure then "__Host-taxis_github" else "taxis_github"
+
+/-- The `Set-Cookie` value for a GitHub sign-in's `state`. -/
+def githubStateCookie (state : String) (secure : Bool) : String :=
+  s!"{githubStateCookieName secure}={state}; Path=/; HttpOnly; SameSite=Lax; Max-Age={githubStateTtl}" ++
+    (if secure then "; Secure" else "")
+
 /-- Redirect the user agent to GitHub's consent screen. Refused unless the *secret* is configured
     too: without it the exchange in `githubCallbackH` cannot succeed, and failing here costs a
-    round trip where failing there costs a trip through GitHub's consent screen first. -/
+    round trip where failing there costs a trip through GitHub's consent screen first.
+
+    The request carries a fresh random `state`, also set as a cookie in this browser; the callback
+    only completes a sign-in that comes back with the same value, i.e. one this browser started. -/
 def githubLoginH (ctx : AppContext) : ApiM ApiResponse := do
   match if ctx.config.githubConfigured then ctx.config.githubClientId else none with
   | none => fail (.server "GitHub OAuth is not configured")
   | some clientId =>
+    let state ← liftIO randomToken
     let params := s!"client_id={urlEncode clientId}&redirect_uri={urlEncode (githubRedirectUri ctx)}" ++
-      s!"&scope={urlEncode "read:user user:email"}"
-    redirect s!"{githubAuthEndpoint}?{params}"
+      s!"&scope={urlEncode "read:user user:email"}&state={state}"
+    let secure := ctx.config.publicBaseUrl.startsWith "https"
+    redirect s!"{githubAuthEndpoint}?{params}" (some (githubStateCookie state secure))
 
 /-- Upsert the actor for an authenticated GitHub identity, creating or linking as needed. -/
 private def upsertGithubActor (db : Db.Conn) (githubId email name : String) : IO Actor := do
@@ -120,6 +138,12 @@ def githubCallbackH (ctx : AppContext) (req : Req) : ApiM ApiResponse := do
   let some clientId := ctx.config.githubClientId | fail (.server "GitHub OAuth is not configured")
   let some clientSecret := ctx.config.githubClientSecret | fail (.server "GitHub OAuth is not configured")
   let some code := req.query "code" | fail (.badRequest "missing authorization code")
+  let secure := ctx.config.publicBaseUrl.startsWith "https"
+  match req.query "state", req.cookie (githubStateCookieName secure) with
+  | some state, some expected =>
+    unless !state.isEmpty && state == expected do
+      fail (.badRequest "this sign-in was not started from this browser; please sign in again")
+  | _, _ => fail (.badRequest "this sign-in was not started from this browser; please sign in again")
   let form := s!"code={urlEncode code}&client_id={urlEncode clientId}&client_secret={urlEncode clientSecret}" ++
     s!"&redirect_uri={urlEncode (githubRedirectUri ctx)}"
   let tokenJson ← liftIO (Http.requestJson "POST" githubTokenEndpoint
@@ -157,7 +181,6 @@ def githubCallbackH (ctx : AppContext) (req : Req) : ApiM ApiResponse := do
     pure a)
   let token ← liftIO randomToken
   ctx.dbM (fun db => Db.createSession db token actor.id sessionTtl)
-  let secure := ctx.config.publicBaseUrl.startsWith "https"
   pure { status := .found, body := Json.mkObj [],
          headers := #[("Location", "/"), ("Set-Cookie", sessionCookie token secure)] }
 

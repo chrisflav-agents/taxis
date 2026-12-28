@@ -1179,6 +1179,41 @@ private def startLogin (ctx : AppContext) (cookie : Option String)
     | none => []
   pure (r, params, cookieValue (respHeader r "Set-Cookie"))
 
+/-- GitHub sign-in: the callback completes only a sign-in this browser started, i.e. one whose
+    `state` comes back matching the cookie the login set. Every refusal happens before the code is
+    exchanged, so none of these reach GitHub. -/
+private def githubStateChecks : IO (List (String × Bool)) := do
+  let path : System.FilePath := "/tmp/issues-github-state-test.sqlite"
+  for suffix in ["", "-wal", "-shm"] do
+    try IO.FS.removeFile (path.toString ++ suffix) catch _ => pure ()
+  let ctx ← AppContext.create { dbPath := path, publicBaseUrl := "https://taxis.test",
+                                githubClientId := some "gh-client", githubClientSecret := some "gh-secret" }
+  let login ← runGet ctx ["auth", "github", "login"] [] none
+  let state := match respHeader login "Location" with
+    | some loc => (parseQuery ((loc.splitOn "?")[1]?.getD "")).lookup "state"
+    | none => none
+  let setCookie := respHeader login "Set-Cookie"
+  let callback (query : List (String × String)) (cookie : Option String) :=
+    runGet ctx ["auth", "github", "callback"] ([("code", "c0de")] ++ query) cookie
+  let isBadRequest (r : Except ApiError ApiResponse) :=
+    match r with | .error (.badRequest _) => true | _ => false
+  let st := state.getD ""
+  pure [
+    ("github: login sends a random state", st.length == 64),
+    ("github: login binds the state to this browser",
+      (setCookie.any (·.startsWith "__Host-taxis_github=")) && cookieValue setCookie == state
+        && setCookie.any (fun c => (c.splitOn "; ").contains "HttpOnly" && (c.splitOn "; ").contains "Secure")),
+    ("github: two logins get different states",
+      (respHeader (← runGet ctx ["auth", "github", "login"] [] none) "Location") != respHeader login "Location"),
+    ("github: a callback without state is refused",
+      isBadRequest (← callback [] (some s!"__Host-taxis_github={st}"))),
+    ("github: a callback without the browser's cookie is refused",
+      isBadRequest (← callback [("state", st)] none)),
+    ("github: a callback whose state is not this browser's is refused",
+      isBadRequest (← callback [("state", st)] (some "__Host-taxis_github=0123"))),
+    ("github: an empty state is refused",
+      isBadRequest (← callback [("state", "")] (some "__Host-taxis_github=")))]
+
 /-- Starting sign-ins is limited per client at the handler: `429` for the one at its bound,
     business as usual for everyone else. -/
 private def oidcLimitChecks : IO (List (String × Bool)) := do
@@ -2159,6 +2194,7 @@ def main : IO Unit := do
   for (name, ok) in ← oidcDbChecks do check name ok
   for (name, ok) in ← oidcEndToEndChecks do check name ok
   for (name, ok) in ← oidcLimitChecks do check name ok
+  for (name, ok) in ← githubStateChecks do check name ok
 
   IO.println "Static files"
   check "static: plain asset path served" (staticSegmentsSafe ["assets", "index-abc123.js"])
