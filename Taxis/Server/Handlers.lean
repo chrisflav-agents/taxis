@@ -1133,6 +1133,10 @@ def dispatch (ctx : AppContext) (req : Req) : ApiM ApiResponse := do
     -- that has access — which needs an administrator, not another trip through Google.
     if req.actor.isNone then fail (.unauthorized "authentication required")
     else fail (.forbidden "your account does not have access to this instance")
+  -- A change made with the session cookie must come from the tracker's own pages: the browser
+  -- sends the cookie with a request another site's page makes, too. API tokens are unaffected.
+  if mutating && req.bySession && crossOrigin ctx req then
+    fail (.forbidden "cross-origin request refused: changes with a browser session must come from this tracker's own pages")
   -- Anyone may read; making changes requires an authenticated actor. Unauthenticated users are
   -- therefore read-only.
   if req.actor.isNone && !isAuthRoute req.segments && mutating then

@@ -25,6 +25,9 @@ structure Req where
   header : String → Option String := fun _ => none
   /-- The authenticated actor, if the request carried a valid session. -/
   actor : Option Actor := none
+  /-- Whether `actor` came from the session cookie rather than an `Authorization` header. A
+      browser attaches the cookie by itself, so this is what a cross-origin write could borrow. -/
+  bySession : Bool := false
   /-- Who the request is from, as limits per client count them (`Http.clientKey` of
       `Http.clientAddr`); `none` where nothing says, as for a request the test suite makes. -/
   client : Option String := none

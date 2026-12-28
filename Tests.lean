@@ -1214,6 +1214,50 @@ private def githubStateChecks : IO (List (String × Bool)) := do
     ("github: an empty state is refused",
       isBadRequest (← callback [("state", "")] (some "__Host-taxis_github=")))]
 
+/-- A change made with the browser session must come from the tracker's own pages; reads, API
+    tokens and requests that are not a browser's are unaffected. Requests go through
+    `resolveActor` as the server's own are, so it is the cookie that authenticates them. -/
+private def crossOriginChecks : IO (List (String × Bool)) := do
+  let path : System.FilePath := "/tmp/issues-cross-origin-test.sqlite"
+  for suffix in ["", "-wal", "-shm"] do
+    try IO.FS.removeFile (path.toString ++ suffix) catch _ => pure ()
+  let ctx ← AppContext.create { dbPath := path, publicBaseUrl := "https://taxis.test" }
+  let a ← ctx.withDb (createActor · { email := "a@x.io", displayName := "A" })
+  let session ← randomToken
+  ctx.withDb (Db.createSession · session a.id sessionTtl)
+  let pat := "issues_pat_crossorigin"
+  let _ ← ctx.withDb (createToken · a.id "cli" (Crypto.sha256Hex pat) "issues_pat_c")
+  let send (method : Std.Http.Method) (segments : List String) (hdrs : List (String × String))
+      (body : String := "") : IO (Except ApiError ApiResponse) := do
+    let req : Req := { method, segments, query := fun _ => none, body,
+                       header := fun h => hdrs.lookup h }
+    (dispatch ctx (← resolveActor ctx req)).run
+  let cookie := ("cookie", s!"issues_session={session}")
+  let create (hdrs : List (String × String)) :=
+    send .post ["issues"] hdrs (Json.mkObj [("title", "t")]).compress
+  let isOk (r : Except ApiError ApiResponse) := match r with | .ok _ => true | .error _ => false
+  let isForbidden (r : Except ApiError ApiResponse) :=
+    match r with | .error (.forbidden _) => true | _ => false
+  pure [
+    ("cross-origin: a same-origin write with the session is accepted",
+      isOk (← create [cookie, ("sec-fetch-site", "same-origin")])),
+    ("cross-origin: a cross-site write with the session is refused",
+      isForbidden (← create [cookie, ("sec-fetch-site", "cross-site")])),
+    ("cross-origin: a same-site (other origin) write with the session is refused",
+      isForbidden (← create [cookie, ("sec-fetch-site", "same-site")])),
+    ("cross-origin: without Sec-Fetch-Site, a foreign Origin is refused",
+      isForbidden (← create [cookie, ("origin", "https://evil.test")])),
+    ("cross-origin: without Sec-Fetch-Site, the tracker's own Origin is accepted",
+      isOk (← create [cookie, ("origin", "https://taxis.test")])),
+    ("cross-origin: a cross-site delete with the session is refused",
+      isForbidden (← send .delete ["issues", "1"] [cookie, ("sec-fetch-site", "cross-site")])),
+    ("cross-origin: a request that is not a browser's is accepted",
+      isOk (← create [cookie])),
+    ("cross-origin: an API token is accepted from anywhere",
+      isOk (← create [("authorization", s!"Bearer {pat}"), ("sec-fetch-site", "cross-site")])),
+    ("cross-origin: reads with the session are unaffected",
+      isOk (← send .get ["me"] [cookie, ("sec-fetch-site", "cross-site")]))]
+
 /-- Starting sign-ins is limited per client at the handler: `429` for the one at its bound,
     business as usual for everyone else. -/
 private def oidcLimitChecks : IO (List (String × Bool)) := do
@@ -2195,6 +2239,7 @@ def main : IO Unit := do
   for (name, ok) in ← oidcEndToEndChecks do check name ok
   for (name, ok) in ← oidcLimitChecks do check name ok
   for (name, ok) in ← githubStateChecks do check name ok
+  for (name, ok) in ← crossOriginChecks do check name ok
 
   IO.println "Static files"
   check "static: plain asset path served" (staticSegmentsSafe ["assets", "index-abc123.js"])

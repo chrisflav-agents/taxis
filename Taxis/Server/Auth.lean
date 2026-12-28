@@ -298,7 +298,9 @@ private def resolveBySession (ctx : AppContext) (req : Req) : IO Req := do
   -- On a reader: this runs before *every* request a browser makes, so putting it on the write
   -- connection meant the whole server took that lock several times per page load merely to find
   -- out who was asking. `sessionActor` only reads.
-  | some tok => pure { req with actor := ← ctx.withRead (Db.sessionActor · tok) }
+  | some tok =>
+    let actor ← ctx.withRead (Db.sessionActor · tok)
+    pure { req with actor, bySession := actor.isSome }
 
 /-- Resolve the actor for a request. An `Authorization: Bearer <token>` header (used by bots)
     takes precedence; the presented secret is hashed and looked up, never compared in plaintext.
