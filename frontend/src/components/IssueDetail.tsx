@@ -26,6 +26,7 @@ import { plainTitle } from "../breadcrumbs";
 import { learnIssueNames, useIssueName, useKnownIssueName } from "../issueNames";
 import { IssueMultiPicker, IssueSelectPicker } from "./IssuePicker";
 import { fuzzyMatch } from "../fuzzy";
+import { webUrl } from "../safeUrl";
 import { ClockIcon, LockedMark, TrashIcon } from "./Icon";
 import type { CascadeState } from "./CascadeStateModal";
 
@@ -706,8 +707,8 @@ function ArtifactRow({ artifact, issue, canEdit, onEdit, onRemove }: {
     <div className="attach-row">
       <span className="attach-main">
         <span className="badge">{artifact.kind}</span>
-        {artifact.display.url
-          ? <a href={artifact.display.url} target="_blank" rel="noreferrer" className="small">{artifact.display.label}</a>
+        {webUrl(artifact.display.url)
+          ? <a href={webUrl(artifact.display.url)} target="_blank" rel="noreferrer" className="small">{artifact.display.label}</a>
           : <span className="muted small">{artifact.display.label}</span>}
       </span>
       {actions}
