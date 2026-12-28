@@ -2144,6 +2144,15 @@ def main : IO Unit := do
   for (name, ok) in ← oidcEndToEndChecks do check name ok
   for (name, ok) in ← oidcLimitChecks do check name ok
 
+  IO.println "Static files"
+  check "static: plain asset path served" (staticSegmentsSafe ["assets", "index-abc123.js"])
+  check "static: root served" (staticSegmentsSafe [])
+  check "static: parent segment refused" (!staticSegmentsSafe ["..", "etc", "passwd"])
+  check "static: decoded slash refused" (!staticSegmentsSafe ["..%2F..%2Fetc%2Fpasswd".replace "%2F" "/"])
+  check "static: decoded backslash refused" (!staticSegmentsSafe ["assets", "..\\..\\x"])
+  check "static: decoded NUL refused" (!staticSegmentsSafe ["index.html\x00.js"])
+  check "static: hidden name refused" (!staticSegmentsSafe [".env"])
+
   IO.println "Timestamp formatting"
   let iso (s : Int64) : String := Client.epochToIso8601Pure ⟨s⟩
   check "epoch zero" (iso 0 == "1970-01-01T00:00:00Z")
