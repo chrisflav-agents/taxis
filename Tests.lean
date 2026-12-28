@@ -1179,6 +1179,51 @@ private def startLogin (ctx : AppContext) (cookie : Option String)
     | none => []
   pure (r, params, cookieValue (respHeader r "Set-Cookie"))
 
+/-- A local server answering `/big` with `total` bytes and `/small` with a few, both chunked and
+    without a `Content-Length`; `sent` counts the bytes of `/big` it got to hand over. -/
+private structure ChunkedServer where
+  total : Nat
+  sent : IO.Ref Nat
+
+private instance : Std.Http.Server.Handler ChunkedServer where
+  ResponseBody := Std.Http.Body.Stream
+  onRequest h req := fun _ => do
+    let piece := ByteArray.mk (Array.replicate 65536 (Char.toNat 'x').toUInt8)
+    let big := (req.line.uri.path.toDecodedSegments.toList.filter (· ≠ "")) == ["big"]
+    Std.Http.Response.ok.stream fun s => do
+      if big then
+        for _ in [0:h.total / piece.size] do
+          s.send (Std.Http.Chunk.ofByteArray piece)
+          h.sent.modify (· + piece.size)
+      else
+        s.send (Std.Http.Chunk.ofByteArray "\"small\"".toUTF8)
+
+/-- Outbound requests with a size limit stop at it, also for a response that does not say its
+    length up front: `curl`'s own `max-filesize` does not catch that one everywhere. -/
+private def responseLimitChecks : IO (List (String × Bool)) := do
+  let server : ChunkedServer := { total := 64 * 1048576, sent := ← IO.mkRef 0 }
+  let addr : Std.Net.SocketAddress := .v4 { addr := Std.Net.IPv4Addr.ofParts 127 0 0 1, port := 0 }
+  let http ← (Std.Http.Server.serve addr server).block
+  let port := match http.localAddr with
+    | some (.v4 a) => a.port
+    | _ => 0
+  let base := s!"http://127.0.0.1:{port}"
+  let small ← Http.requestJson "GET" s!"{base}/small" (limits := Http.Limits.userUrl)
+  let big ← Http.request "GET" s!"{base}/big" (limits := Http.Limits.userUrl)
+  let sent ← server.sent.get
+  -- The bound in Lean on its own, whether or not this `curl` stops a chunked response itself.
+  let child ← IO.Process.spawn { cmd := "curl", args := #["-s", s!"{base}/big"], stdout := .piped }
+  let bounded ← Http.readBounded child.stdout (some 1048576)
+  child.kill
+  let _ ← child.wait
+  (http.shutdown).block
+  pure [
+    ("response limit: a small chunked response is read",
+      match small with | .ok j => j == Json.str "small" | .error _ => false),
+    ("response limit: a chunked response past the limit is refused", big matches .error _),
+    ("response limit: and not read to its end", sent < server.total / 2),
+    ("response limit: reading stops past the bound", bounded.isNone)]
+
 /-- GitHub sign-in: the callback completes only a sign-in this browser started, i.e. one whose
     `state` comes back matching the cookie the login set. Every refusal happens before the code is
     exchanged, so none of these reach GitHub. -/
@@ -1203,6 +1248,12 @@ private def githubStateChecks : IO (List (String × Bool)) := do
     ("github: login binds the state to this browser",
       (setCookie.any (·.startsWith "__Host-taxis_github=")) && cookieValue setCookie == state
         && setCookie.any (fun c => (c.splitOn "; ").contains "HttpOnly" && (c.splitOn "; ").contains "Secure")),
+    ("github: the state cookie is cleared with the same name and attributes",
+      let attrs (c : String) := ((c.splitOn "; ").drop 1).filter (!·.startsWith "Max-Age=")
+      let set := githubStateCookie st true
+      let clear := githubStateClearCookie true
+      clear.startsWith "__Host-taxis_github=;" && attrs clear == attrs set
+        && (clear.splitOn "; ").contains "Max-Age=0"),
     ("github: two logins get different states",
       (respHeader (← runGet ctx ["auth", "github", "login"] [] none) "Location") != respHeader login "Location"),
     ("github: a callback without state is refused",
@@ -1249,6 +1300,11 @@ private def crossOriginChecks : IO (List (String × Bool)) := do
       isForbidden (← create [cookie, ("origin", "https://evil.test")])),
     ("cross-origin: without Sec-Fetch-Site, the tracker's own Origin is accepted",
       isOk (← create [cookie, ("origin", "https://taxis.test")])),
+    ("cross-origin: without Sec-Fetch-Site, an opaque Origin (null) is refused",
+      isForbidden (← create [cookie, ("origin", "null")])),
+    ("cross-origin: a same-origin PATCH with the session is accepted",
+      isOk (← send .patch ["issues", "1"] [cookie, ("sec-fetch-site", "same-origin"),
+        ("origin", "https://taxis.test")] (Json.mkObj [("title", "t2")]).compress)),
     ("cross-origin: a cross-site delete with the session is refused",
       isForbidden (← send .delete ["issues", "1"] [cookie, ("sec-fetch-site", "cross-site")])),
     ("cross-origin: a request that is not a browser's is accepted",
@@ -2239,6 +2295,7 @@ def main : IO Unit := do
   for (name, ok) in ← oidcEndToEndChecks do check name ok
   for (name, ok) in ← oidcLimitChecks do check name ok
   for (name, ok) in ← githubStateChecks do check name ok
+  for (name, ok) in ← responseLimitChecks do check name ok
   for (name, ok) in ← crossOriginChecks do check name ok
 
   IO.println "Static files"
