@@ -126,6 +126,15 @@ def readStatic (p : System.FilePath) (cacheable : Bool) : IO ByteArray := do
 def fileEtag (md : IO.FS.Metadata) : String :=
   s!"\"{md.byteSize}-{md.modified.sec}.{md.modified.nsec}\""
 
+/-- Whether every path segment names a plain entry inside the frontend directory.
+
+    The segments arrive percent-decoded, so one of them can carry a separator (`%2F`, `%5C`) or a
+    NUL that the raw path did not show; joining such a segment would step outside `frontendDir`.
+    Dot segments and hidden names are refused as well — the build output contains neither. -/
+def staticSegmentsSafe (segs : List String) : Bool :=
+  segs.all fun s =>
+    !s.isEmpty && !s.startsWith "." && !s.any (fun c => c == '/' || c == '\\' || c == '\x00')
+
 /-- Serve a static file from the configured frontend directory, falling back to `index.html`
     for client-side routes (SPA). Rejects path-traversal attempts.
 
@@ -134,7 +143,7 @@ def fileEtag (md : IO.FS.Metadata) : String :=
     that with anything but the whole file again. -/
 def serveStatic (ctx : AppContext) (segs : List String) (acceptEncoding : Option String)
     (ifNoneMatch : Option String) : Async (Response Body.Full) := do
-  if segs.any (fun s => s == "..") then
+  if !staticSegmentsSafe segs then
     return ← Response.notFound.text "not found"
   let rel := if segs.isEmpty then "index.html" else "/".intercalate segs
   let serveFile (p : System.FilePath) (ct : String) (cacheControl : String) (cacheable : Bool) :

@@ -199,6 +199,15 @@ def sameOrigin (ctx : AppContext) (req : Req) : Bool :=
         (req.header "host").any fun h => o == s!"http://{h}" || o == s!"https://{h}"
     | none => false
 
+/-- Whether a browser says this request was sent by a page of another origin: `Sec-Fetch-Site`
+    other than `same-origin` (or `none`, a navigation the user started), or, from a browser that
+    does not send it, an `Origin` that is not the tracker's (`sameOrigin`). A request carrying
+    neither header is not a browser's and is not counted as cross-origin. -/
+def crossOrigin (ctx : AppContext) (req : Req) : Bool :=
+  match req.header "sec-fetch-site" with
+  | some site => site != "same-origin" && site != "none"
+  | none => (req.header "origin").isSome && !sameOrigin ctx req
+
 /-- The actor of the request's browser session — the session cookie only, never a bearer token. -/
 def sessionActorOf (ctx : AppContext) (req : Req) : ApiM (Option Actor) := do
   match req.sessionToken with

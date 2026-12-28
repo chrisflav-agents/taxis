@@ -57,6 +57,9 @@ structure Limits where
   maxTime : Option Nat := none
   /-- Refuse a response body larger than this many bytes. -/
   maxFilesize : Option Nat := none
+  /-- Use `http` or `https` only, for the request and for every redirect it follows: no `file`,
+      `gopher`, `dict` or any other scheme `curl` would otherwise accept in a URL it is given. -/
+  webOnly : Bool := false
 deriving Repr
 
 /-- Whether `url` is plain `http` to a loopback host: `localhost`, `127.0.0.1` or `[::1]`, with
@@ -84,6 +87,12 @@ def isLoopbackHttp (url : String) : Bool := Id.run do
   let portOk := port.isEmpty || (port.startsWith ":" && (port.drop 1).all Char.isDigit)
   return portOk && ["localhost", "127.0.0.1", "[::1]"].contains host.toLower
 
+/-- The limits for a request to a URL a user typed in (a check's endpoint): `http` or `https`
+    only, and bounded in time and size like `Limits.outbound`, as the far end is whatever the user
+    chose. -/
+def Limits.userUrl : Limits :=
+  { webOnly := true, maxTime := some 10, maxFilesize := some 1048576 }
+
 /-- The limits for requests to OpenID providers. Plain `http` is allowed for the first request
     only to a loopback address (`isLoopbackHttp`) — a provider on the developer's machine, the one
     place configuration and discovery accept an `http` issuer — and never on a redirect. -/
@@ -102,10 +111,15 @@ def curlConfig (method : String) (url : String) (headers : Array (String × Stri
     "silent", "show-error", "location",
     s!"request = {curlQuote method}",
     s!"write-out = {curlQuote "\n%{http_code}"}"]
-  let lines := if limits.httpsOnly then lines.push s!"proto = {curlQuote "=https"}" else lines
+  let lines := if limits.httpsOnly then lines.push s!"proto = {curlQuote "=https"}"
+    else if limits.webOnly then lines.push s!"proto = {curlQuote "=http,https"}"
+    else lines
   -- Redirects are followed (`location`); where any request is bounded, so are they.
   let bounded := limits.httpsOnly || limits.maxTime.isSome || limits.maxFilesize.isSome
-  let lines := if bounded then lines.push s!"proto-redir = {curlQuote "=https"}" else lines
+  let lines := if limits.webOnly && !limits.httpsOnly then
+      lines.push s!"proto-redir = {curlQuote "=http,https"}"
+    else if bounded then lines.push s!"proto-redir = {curlQuote "=https"}"
+    else lines
   let lines := match limits.maxTime with
     | some t => lines.push s!"max-time = {curlQuote (toString t)}"
     | none => lines
@@ -134,7 +148,26 @@ private def feed (h : IO.FS.Handle) (s : String) : IO Unit := do
   h.putStr s
   h.flush
 
-/-- Perform an HTTP request via `curl`. Headers are `(name, value)` pairs. -/
+/-- What `curl` may write besides the body: the newline and status code `write-out` appends. -/
+def outputSlack : Nat := 64
+
+/-- Read `h` to its end, or stop once more than `max` bytes have come and return `none`. Read in
+    chunks, so a response that never ends is not held in memory past the bound. -/
+partial def readBounded (h : IO.FS.Handle) (max : Option Nat) : IO (Option ByteArray) :=
+  go .empty
+where
+  go (acc : ByteArray) : IO (Option ByteArray) := do
+    let chunk ← h.read 65536
+    if chunk.isEmpty then return some acc
+    let acc := acc ++ chunk
+    if max.any (acc.size > ·) then return none
+    go acc
+
+/-- Perform an HTTP request via `curl`. Headers are `(name, value)` pairs.
+
+    `limits.maxFilesize` is enforced here as well as by `curl`: `max-filesize` only bounds a
+    response that announces its length (older `curl`s, such as Debian bookworm's, let a chunked
+    one through), so the output is read up to the bound and `curl` stopped past it. -/
 def request (method : String) (url : String)
     (headers : Array (String × String) := #[]) (body : Option String := none)
     (limits : Limits := {}) : IO (Except String Response) := do
@@ -146,13 +179,18 @@ def request (method : String) (url : String)
   let (stdin, child) ← child.takeStdin
   feed stdin config
   let stderrTask ← IO.asTask child.stderr.readToEnd Task.Priority.dedicated
-  let stdout ← child.stdout.readToEnd
+  let stdout? ← readBounded child.stdout (limits.maxFilesize.map (· + outputSlack))
+  if stdout?.isNone then child.kill
   let stderr ← match ← IO.wait stderrTask with
     | .ok s => pure s
     | .error _ => pure ""
   let exitCode ← child.wait
+  let some stdoutBytes := stdout?
+    | return .error s!"response larger than {limits.maxFilesize.getD 0} bytes"
   if exitCode != 0 then
     return .error s!"curl exited {exitCode}: {stderr.trimAscii}"
+  let some stdout := String.fromUTF8? stdoutBytes
+    | return .error "response is not valid UTF-8"
   -- The body is followed by a final line containing the HTTP status code.
   let parts := stdout.splitOn "\n"
   match parts.getLast? with
