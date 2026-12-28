@@ -91,7 +91,7 @@ def jsonEndpointEvaluate (_db : Db.Conn) (config : Json) (_issue : Issue) (_arti
           | none => "Authorization"
         baseHeaders.push (name, v)
     | none => baseHeaders
-  match ← Http.requestJson "GET" url headers with
+  match ← Http.requestJson "GET" url headers (limits := Http.Limits.userUrl) with
   | .error e => return (.error, some s!"fetch failed: {e}")
   | .ok j =>
     match getPath j path with

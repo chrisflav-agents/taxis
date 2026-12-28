@@ -57,6 +57,9 @@ structure Limits where
   maxTime : Option Nat := none
   /-- Refuse a response body larger than this many bytes. -/
   maxFilesize : Option Nat := none
+  /-- Use `http` or `https` only, for the request and for every redirect it follows: no `file`,
+      `gopher`, `dict` or any other scheme `curl` would otherwise accept in a URL it is given. -/
+  webOnly : Bool := false
 deriving Repr
 
 /-- Whether `url` is plain `http` to a loopback host: `localhost`, `127.0.0.1` or `[::1]`, with
@@ -84,6 +87,12 @@ def isLoopbackHttp (url : String) : Bool := Id.run do
   let portOk := port.isEmpty || (port.startsWith ":" && (port.drop 1).all Char.isDigit)
   return portOk && ["localhost", "127.0.0.1", "[::1]"].contains host.toLower
 
+/-- The limits for a request to a URL a user typed in (a check's endpoint): `http` or `https`
+    only, and bounded in time and size like `Limits.outbound`, as the far end is whatever the user
+    chose. -/
+def Limits.userUrl : Limits :=
+  { webOnly := true, maxTime := some 10, maxFilesize := some 1048576 }
+
 /-- The limits for requests to OpenID providers. Plain `http` is allowed for the first request
     only to a loopback address (`isLoopbackHttp`) — a provider on the developer's machine, the one
     place configuration and discovery accept an `http` issuer — and never on a redirect. -/
@@ -102,10 +111,15 @@ def curlConfig (method : String) (url : String) (headers : Array (String × Stri
     "silent", "show-error", "location",
     s!"request = {curlQuote method}",
     s!"write-out = {curlQuote "\n%{http_code}"}"]
-  let lines := if limits.httpsOnly then lines.push s!"proto = {curlQuote "=https"}" else lines
+  let lines := if limits.httpsOnly then lines.push s!"proto = {curlQuote "=https"}"
+    else if limits.webOnly then lines.push s!"proto = {curlQuote "=http,https"}"
+    else lines
   -- Redirects are followed (`location`); where any request is bounded, so are they.
   let bounded := limits.httpsOnly || limits.maxTime.isSome || limits.maxFilesize.isSome
-  let lines := if bounded then lines.push s!"proto-redir = {curlQuote "=https"}" else lines
+  let lines := if limits.webOnly && !limits.httpsOnly then
+      lines.push s!"proto-redir = {curlQuote "=http,https"}"
+    else if bounded then lines.push s!"proto-redir = {curlQuote "=https"}"
+    else lines
   let lines := match limits.maxTime with
     | some t => lines.push s!"max-time = {curlQuote (toString t)}"
     | none => lines

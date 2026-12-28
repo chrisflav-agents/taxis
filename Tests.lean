@@ -1607,6 +1607,22 @@ def main : IO Unit := do
   check "github-ci registered" ((← Plugins.checkHandler? "github-ci").isSome)
   check "json-endpoint registered" ((← Plugins.checkHandler? "json-endpoint").isSome)
   check "unknown kind absent" ((← Plugins.artifactHandler? "nope").isNone)
+  -- A check's endpoint is a URL the user typed: only `http` and `https` are fetched, and the
+  -- contents of a local file never come back as the check's detail.
+  let userCfg := Http.curlConfig "GET" "http://status.example/x" (limits := Http.Limits.userUrl)
+  check "check URL: http and https only, on redirects too"
+    ((userCfg.splitOn "\n").contains "proto = \"=http,https\""
+      && (userCfg.splitOn "\n").contains "proto-redir = \"=http,https\"")
+  check "check URL: bounded in time and size"
+    ((userCfg.splitOn "\n").contains "max-time = \"10\""
+      && (userCfg.splitOn "\n").contains "max-filesize = \"1048576\"")
+  let localFile : System.FilePath := "/tmp/issues-selftest-check-file.json"
+  IO.FS.writeFile localFile "{\"secret\": \"local-file-contents\"}"
+  let (fileStatus, fileDetail) ← Plugins.jsonEndpointEvaluate db
+    (Json.mkObj [("url", Json.str s!"file://{localFile}"), ("path", "secret"), ("op", "exists")])
+    child #[]
+  check "check URL: file:// is not fetched"
+    (fileStatus == .error && !((fileDetail.getD "").splitOn "local-file-contents").length > 1)
   match ← Plugins.artifactHandler? "github-branch" with
   | some h =>
     check "valid payload accepted" ((← h.validate (Json.mkObj [("owner", "o"), ("repo", "r"), ("branch", "b")])) |>.toOption |>.isSome)
