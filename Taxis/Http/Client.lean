@@ -148,7 +148,26 @@ private def feed (h : IO.FS.Handle) (s : String) : IO Unit := do
   h.putStr s
   h.flush
 
-/-- Perform an HTTP request via `curl`. Headers are `(name, value)` pairs. -/
+/-- What `curl` may write besides the body: the newline and status code `write-out` appends. -/
+def outputSlack : Nat := 64
+
+/-- Read `h` to its end, or stop once more than `max` bytes have come and return `none`. Read in
+    chunks, so a response that never ends is not held in memory past the bound. -/
+partial def readBounded (h : IO.FS.Handle) (max : Option Nat) : IO (Option ByteArray) :=
+  go .empty
+where
+  go (acc : ByteArray) : IO (Option ByteArray) := do
+    let chunk ← h.read 65536
+    if chunk.isEmpty then return some acc
+    let acc := acc ++ chunk
+    if max.any (acc.size > ·) then return none
+    go acc
+
+/-- Perform an HTTP request via `curl`. Headers are `(name, value)` pairs.
+
+    `limits.maxFilesize` is enforced here as well as by `curl`: `max-filesize` only bounds a
+    response that announces its length (older `curl`s, such as Debian bookworm's, let a chunked
+    one through), so the output is read up to the bound and `curl` stopped past it. -/
 def request (method : String) (url : String)
     (headers : Array (String × String) := #[]) (body : Option String := none)
     (limits : Limits := {}) : IO (Except String Response) := do
@@ -160,13 +179,18 @@ def request (method : String) (url : String)
   let (stdin, child) ← child.takeStdin
   feed stdin config
   let stderrTask ← IO.asTask child.stderr.readToEnd Task.Priority.dedicated
-  let stdout ← child.stdout.readToEnd
+  let stdout? ← readBounded child.stdout (limits.maxFilesize.map (· + outputSlack))
+  if stdout?.isNone then child.kill
   let stderr ← match ← IO.wait stderrTask with
     | .ok s => pure s
     | .error _ => pure ""
   let exitCode ← child.wait
+  let some stdoutBytes := stdout?
+    | return .error s!"response larger than {limits.maxFilesize.getD 0} bytes"
   if exitCode != 0 then
     return .error s!"curl exited {exitCode}: {stderr.trimAscii}"
+  let some stdout := String.fromUTF8? stdoutBytes
+    | return .error "response is not valid UTF-8"
   -- The body is followed by a final line containing the HTTP status code.
   let parts := stdout.splitOn "\n"
   match parts.getLast? with
