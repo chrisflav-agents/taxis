@@ -10,11 +10,17 @@ on:
   pull_request:
   workflow_dispatch:
 
+# Nothing here writes to the repository; the token every job gets can only read it.
+permissions:
+  contents: read
+
 jobs:
   backend:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       # The server links zlib for API response compression (bindings/gzip.c), so the headers have
       # to be present before `lake build`. Present on the current runner image, but named here
       # rather than relied on: an image change would otherwise break the build with a link error
@@ -29,6 +35,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -52,6 +60,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       # The server links zlib for API response compression (bindings/gzip.c), so the headers have
       # to be present before `lake build`. Present on the current runner image, but named here
       # rather than relied on: an image change would otherwise break the build with a link error

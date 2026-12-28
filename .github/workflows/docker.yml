@@ -35,6 +35,9 @@ jobs:
 
     steps:
       - uses: actions/checkout@v5
+        with:
+          # No later step talks to the repository; the registry login below uses its own token.
+          persist-credentials: false
 
       # buildx, for the layer cache below — the classic builder cannot read type=gha.
       - uses: docker/setup-buildx-action@v3
