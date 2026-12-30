@@ -90,7 +90,9 @@ private def schemas : Json := obj [
   -- agrees. Declaring `ArtifactInput` here made the one field the endpoint does not want the
   -- one field the spec demanded.
   ("ArtifactPatch", schemaObj [("kind", typ "string"), ("payload", typ "object")] []),
+  -- `config` without its secret fields; `configSecrets` names the ones that hold a value.
   ("Check", schemaObj [("id", typ "integer"), ("kind", typ "string"), ("config", typ "object"),
+    ("configSecrets", arrayOf (typ "string")),
     ("status", enumStr ["pending", "passing", "failing", "error"]), ("detail", nullable "string"),
     ("lastRun", nullable "integer")]),
   ("CheckInput", schemaObj [("kind", typ "string"), ("config", typ "object")] ["kind"]),

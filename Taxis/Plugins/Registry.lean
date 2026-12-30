@@ -33,6 +33,10 @@ structure FieldSpec where
   required : Bool := false
   placeholder : Option String := none
   help : Option String := none
+  /-- A credential: stored and used by the server, never sent back out. Checks returned by the API
+      carry the names of the secret fields that hold a value (`configSecrets`) in place of the
+      values, and an edit that leaves one out keeps the stored value (see `mergeSecretConfig`). -/
+  secret : Bool := false
 deriving Repr, Inhabited, ToJson
 
 /-- Handler for one artifact `kind`: validates payloads and summarises them. Validation and
@@ -140,6 +144,45 @@ def artifactHandler? (kind : String) : IO (Option ArtifactHandler) :=
 
 def checkHandler? (kind : String) : IO (Option CheckHandler) :=
   return (← checkRegistryRef.get).get? kind
+
+/-- Whether `config` holds a value for field `name`: present, and neither `null` nor `""`. -/
+private def hasValue (config : Json) (name : String) : Bool :=
+  match config.getObjVal? name with
+  | .ok .null | .ok (.str "") | .error _ => false
+  | .ok _ => true
+
+/-- A check as the API shows it: the stored record with every secret config field (`FieldSpec.secret`)
+    removed, and a `configSecrets` array naming the secret fields that hold a value — so a client
+    can say a credential is set without ever receiving it. A check whose kind has no registered
+    handler shows no config at all, since nothing says which of its fields are secret. -/
+def checkView (c : Check) : IO Json := do
+  let (config, secrets) ← match ← checkHandler? c.kind with
+    | none => pure (Json.mkObj [], #[])
+    | some h =>
+      let names := (h.fields.filter (·.secret)).map (·.name)
+      let set := names.filter (hasValue c.config ·)
+      let config := match c.config with
+        | .obj m => Json.obj (names.foldl (fun m k => m.erase k) m)
+        | j => j
+      pure (config, set)
+  pure ((toJson c).setObjVal! "config" config |>.setObjVal! "configSecrets" (toJson secrets))
+
+/-- The config an edit of a check stores: `incoming`, except that a secret field it leaves out (or
+    sends as `null`) keeps the value in `stored`, since a client never had that value to send back.
+    A secret field sent as `""` is cleared. Other fields are taken from `incoming` as they are. -/
+def mergeSecretConfig (h : CheckHandler) (stored incoming : Json) : Json := Id.run do
+  let mut out := incoming
+  for f in h.fields do
+    unless f.secret do continue
+    match incoming.getObjVal? f.name, stored.getObjVal? f.name with
+    | .ok (.str ""), _ =>
+      out := match out with | .obj m => .obj (m.erase f.name) | j => j
+    | .ok .null, .ok v | .error _, .ok v =>
+      if let .obj _ := out then out := out.setObjVal! f.name v
+    | .ok .null, .error _ =>
+      out := match out with | .obj m => .obj (m.erase f.name) | j => j
+    | _, _ => pure ()
+  return out
 
 def artifactKinds : IO (Array String) :=
   return (← artifactRegistryRef.get).toList.map Prod.fst |>.toArray

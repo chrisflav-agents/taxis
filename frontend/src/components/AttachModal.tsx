@@ -182,7 +182,9 @@ export function AttachModal({
 }: {
   title: string;
   kinds: PluginKind[];
-  existing?: { kind: string; value: unknown };
+  /** `storedSecrets` names the secret fields that hold a value on the server: their values are
+   *  never sent to the client, so the form leaves them as stored unless a new one is typed in. */
+  existing?: { kind: string; value: unknown; storedSecrets?: string[] };
   /** The issue being attached to. Only a `markdown` field uses it, and only for its preview. */
   issue?: number;
   onClose: () => void;
@@ -203,6 +205,9 @@ export function AttachModal({
     return seeded;
   });
   const [err, setErr] = useState<string | null>(null);
+  // Secret fields with a stored value the user asked to remove.
+  const [cleared, setCleared] = useState<Record<string, boolean>>({});
+  const stored = new Set(existing?.storedSecrets ?? []);
 
   const selected = kinds.find((k) => k.kind === kind);
 
@@ -224,8 +229,10 @@ export function AttachModal({
       const raw = values[f.name];
       if (f.type === "boolean") { payload[f.name] = !!raw; continue; }
       const s = String(raw ?? "").trim();
+      if (f.secret && s === "" && cleared[f.name]) { payload[f.name] = ""; continue; }
       if (s === "") {
-        if (f.required) { setErr(`${f.label} is required`); return; }
+        // A stored secret left blank is kept as it is: the server fills it back in.
+        if (f.required && !(f.secret && stored.has(f.name))) { setErr(`${f.label} is required`); return; }
         continue;
       }
       if (f.type === "number") {
@@ -279,6 +286,18 @@ export function AttachModal({
               <MarkdownField value={String(values[f.name] ?? "")} placeholder={f.placeholder ?? ""} help={f.help} issue={issue} onChange={(v) => setField(f.name, v)} />
             ) : f.type === "text" ? (
               <AutoTextarea value={String(values[f.name] ?? "")} placeholder={f.placeholder ?? ""} onChange={(e) => setField(f.name, e.target.value)} />
+            ) : f.secret ? (
+              <>
+                <input type="password" autoComplete="off" value={String(values[f.name] ?? "")} disabled={!!cleared[f.name]}
+                  placeholder={stored.has(f.name) ? "stored — leave blank to keep the existing value" : (f.placeholder ?? "")}
+                  onChange={(e) => setField(f.name, e.target.value)} />
+                {stored.has(f.name) && (
+                  <label className="muted small">
+                    <input type="checkbox" checked={!!cleared[f.name]} onChange={(e) => setCleared((prev) => ({ ...prev, [f.name]: e.target.checked }))} />
+                    {" "}remove the stored value
+                  </label>
+                )}
+              </>
             ) : (
               <input type={f.type === "number" ? "number" : "text"} value={String(values[f.name] ?? "")} placeholder={f.placeholder ?? ""} onChange={(e) => setField(f.name, e.target.value)} />
             )}

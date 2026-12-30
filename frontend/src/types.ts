@@ -71,7 +71,10 @@ export interface Artifact {
 export interface Check {
   id: number;
   kind: string;
+  /** The config without its secret fields (credentials are never sent back out). */
   config: unknown;
+  /** Names of the secret config fields that hold a stored value. */
+  configSecrets?: string[];
   status: CheckStatus;
   detail: string | null;
   lastRun: number | null;
@@ -301,6 +304,9 @@ export interface FieldSpec {
   required: boolean;
   placeholder: string | null;
   help: string | null;
+  /** A credential: the server never returns its value. Editing leaves it as stored unless a new
+   *  value is entered (or it is cleared). */
+  secret?: boolean;
 }
 
 export interface PluginKind {

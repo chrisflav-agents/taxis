@@ -369,8 +369,11 @@ private def loadDetail (db : Db.Conn) (id : IssueId) (actor : Option Actor) : IO
 def getIssueH (ctx : AppContext) (id : Int64) (actor : Option Actor) : ApiM ApiResponse := do
   match ← ctx.readM (loadDetail · ⟨id⟩ actor) with
   -- The embedded assignees are reduced like `/actors` is: an anonymous reader gets names, not emails.
-  | some d => ok ((toJson d).setObjVal! "assignedActors"
-      (Json.arr (d.assignedActors.map (Actor.viewFor actor))))
+  -- Checks show no credentials (`Plugins.checkView`).
+  | some d =>
+    let checks ← liftIO (d.attachedChecks.mapM Plugins.checkView)
+    ok ((toJson d).setObjVal! "assignedActors"
+      (Json.arr (d.assignedActors.map (Actor.viewFor actor))) |>.setObjVal! "attachedChecks" (Json.arr checks))
   | none => fail (.notFound s!"issue {id} not found")
 
 /-- The containment path above an issue, root first, excluding the issue itself.
@@ -499,10 +502,13 @@ def deleteArtifactH (ctx : AppContext) (id : Int64) (req : Req) : ApiM ApiRespon
 
 /-! ## Checks -/
 
+/-- A check as a response carries it: without the values of its secret config fields. -/
+private def checkJson (c : Check) : ApiM Json := liftIO (Plugins.checkView c)
+
 /-- The checks on an issue. Only for a visible issue, as with its history. -/
 def listChecksH (ctx : AppContext) (issueId : Int64) (actor : Option Actor) : ApiM ApiResponse := do
   match ← ctx.readM (readIfVisible · ⟨issueId⟩ actor (Db.issueChecks · ⟨issueId⟩)) with
-  | some checks => ok (toJson checks)
+  | some checks => ok (Json.arr (← checks.mapM checkJson))
   | none => fail (.notFound s!"issue {issueId} not found")
 
 def createCheckH (ctx : AppContext) (issueId : Int64) (req : Req) : ApiM ApiResponse := do
@@ -521,11 +527,13 @@ def createCheckH (ctx : AppContext) (issueId : Int64) (req : Req) : ApiM ApiResp
         let c ← Db.createCheck db ⟨issueId⟩ input
         Db.recordEvent db ⟨issueId⟩ actorId "check_added" (Json.mkObj [("kind", input.kind)])
         pure (some c)) with
-  | some c => created (toJson c)
+  | some c => created (← checkJson c)
   | none => fail (.notFound s!"issue {issueId} not found")
 
 /-- Edit an attached check's config. As with artifacts the kind is fixed; the check goes back to
-    `pending` because its stored result described the config it had before. -/
+    `pending` because its stored result described the config it had before. A secret field the
+    edit leaves out keeps its stored value (`Plugins.mergeSecretConfig`): the client was never
+    sent it, so it cannot send it back. -/
 def updateCheckH (ctx : AppContext) (id : Int64) (req : Req) : ApiM ApiResponse := do
   ensureAttachedVisible ctx (Db.checkIssue · ⟨id⟩) req.actor s!"check {id}"
   match ← ctx.dbM (Db.getCheck · ⟨id⟩) with
@@ -536,12 +544,14 @@ def updateCheckH (ctx : AppContext) (id : Int64) (req : Req) : ApiM ApiResponse 
     | some k => if k != chk.kind then
         fail (.unprocessable s!"a check's kind cannot be changed (it is '{chk.kind}'); remove it and add a new one")
     | none => pure ()
-    let config := (body.getObjVal? "config").toOption.getD .null
-    match ← liftIO (Plugins.checkHandler? chk.kind) with
+    let incoming := (body.getObjVal? "config").toOption.getD .null
+    let config ← match ← liftIO (Plugins.checkHandler? chk.kind) with
     | none => fail (.unprocessable s!"unknown check kind '{chk.kind}'")
-    | some h => match h.validateConfig config with
+    | some h =>
+      let config := Plugins.mergeSecretConfig h chk.config incoming
+      match h.validateConfig config with
       | .error e => fail (.unprocessable s!"invalid {chk.kind} config: {e}")
-      | .ok _ => pure ()
+      | .ok _ => pure config
     let actorId := req.actor.map (·.id)
     match ← ctx.dbM (fun db => do
         match ← Db.checkIssue db ⟨id⟩ with
@@ -552,7 +562,7 @@ def updateCheckH (ctx : AppContext) (id : Int64) (req : Req) : ApiM ApiResponse 
             Db.recordEvent db issueId actorId "check_updated" (Json.mkObj [("kind", chk.kind)])
           pure (some updated)) with
     | some true => match ← ctx.dbM (Db.getCheck · ⟨id⟩) with
-      | some c => ok (toJson c)
+      | some c => ok (← checkJson c)
       | none => fail (.notFound s!"check {id} not found")
     | _ => fail (.notFound s!"check {id} not found")
 
@@ -575,7 +585,7 @@ def deleteCheckH (ctx : AppContext) (id : Int64) (req : Req) : ApiM ApiResponse 
 def runCheckH (ctx : AppContext) (id : Int64) (actor : Option Actor) : ApiM ApiResponse := do
   ensureAttachedVisible ctx (Db.checkIssue · ⟨id⟩) actor s!"check {id}"
   match ← liftIO (runCheck ctx ⟨id⟩) with
-  | some c => ok (toJson c)
+  | some c => ok (← checkJson c)
   | none => fail (.notFound s!"check {id} not found")
 
 /-! ## Graph -/
