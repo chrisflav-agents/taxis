@@ -363,8 +363,69 @@ def jwksRefreshChecks : IO (List (String × Bool)) := do
     ("jwks: again once they are older than jwksTtl", third == 2),
     ("jwks: again for an unknown key once the gap has passed", fourth == 3)]
 
+/-! ## Size limits -/
+
+/-- Call `dispatch` with a query string, answering the whole response. -/
+def callQ (ctx : AppContext) (segments : List String) (query : List (String × String))
+    (actor : Option Actor := none) (method : Std.Http.Method := .get) :
+    IO (Except ApiError ApiResponse) := do
+  let req : Req := { method, segments, query := (query.lookup ·), body := "{}", actor }
+  (dispatch ctx req).run
+
+def sizeLimitChecks : IO (List (String × Bool)) := do
+  let ctx ← freshContext "size-limits"
+  let a ← ctx.withDb (createActor · { email := "a@x.io", displayName := "A" })
+  let admin ← ctx.withDb (createActor · { email := "root@x.io", displayName := "Root" })
+  ctx.withDb (setActorAdmin · admin.id true)
+  let admin := { admin with admin := true }
+  let n := issueListMaxLimit + 5
+  ctx.withDb fun db => do
+    for i in [0:n] do let _ ← createIssue db { title := s!"issue {i}" }
+  let size (r : Except ApiError ApiResponse) := match r with
+    | .ok resp => (resp.body.getArr?.toOption.map (·.size)).getD 0
+    | .error _ => 0
+  let next (r : Except ApiError ApiResponse) := match r with
+    | .ok resp => (resp.headers.find? (fun (h : String × String) => h.1 == "X-Next-Offset")).map Prod.snd
+    | .error _ => none
+  let all ← callQ ctx ["issues"] []
+  let asked ← callQ ctx ["issues"] [("limit", "100000")]
+  let rest ← callQ ctx ["issues"] [("offset", toString issueListMaxLimit)]
+  let index ← callQ ctx ["issues", "index"] [("limit", "100000")]
+  let tooManyIds ← callQ ctx ["issues", "index"]
+    [("ids", ",".intercalate ((List.range 1001).map toString))]
+  let mcp ← call ctx .post ["mcp"] none (Json.mkObj [("jsonrpc", "2.0"), ("id", 1),
+    ("method", "tools/call"), ("params", Json.mkObj [("name", "taxis_list_issues"),
+      ("arguments", Json.mkObj [])])])
+  let mcpCount := match mcp with
+    | .ok j => ((j.getObjVal? "result" >>= (·.getObjValAs? (Array Json) "content")).toOption.bind
+        (·[0]?) |>.bind (fun (c : Json) => (c.getObjValAs? String "text").toOption)
+        |>.bind (fun t => (Json.parse t).toOption) |>.bind (fun (x : Json) => x.getArr?.toOption)
+        |>.map (·.size)).getD 0
+    | .error _ => 0
+  let graph ← callQ ctx ["graph"] []
+  let graphTruncated := match graph with
+    | .ok r => (r.body.getObjValAs? Bool "truncated").toOption == some false
+    | .error _ => false
+  let refreshByMember ← callQ ctx ["repo-graph", "refresh"] [] (some a) .post
+  let refreshByAdmin ← callQ ctx ["repo-graph", "refresh"] [] (some admin) .post
+  let notifications ← callQ ctx ["me", "notifications"] [("limit", "100000")] (some a)
+  pure [
+    ("limits: /issues answers at most one page", size all == issueListMaxLimit),
+    ("limits: and says where the next starts", next all == some (toString issueListMaxLimit)),
+    ("limits: a larger limit is capped", size asked == issueListMaxLimit),
+    ("limits: the rest is a page further", size rest == 5 && next rest == none),
+    ("limits: the index pages too", size index == n && next index == none),
+    ("limits: the index refuses too many ids", tooManyIds matches .error (.badRequest _)),
+    ("limits: the MCP issue list answers its default page", mcpCount == mcpListIssuesLimit),
+    ("limits: the graph says whether it is complete", graphTruncated),
+    ("limits: notifications are capped", notifications matches .ok _),
+    ("limits: refreshing the repository graph needs an admin",
+      refreshByMember matches .error (.forbidden _)),
+    ("limits: an admin may refresh it", refreshByAdmin matches .ok _)]
+
 def hardeningChecks : IO (List (String × Bool)) := do
   pure ((← checkRunChecks) ++ (← checkCredentialChecks) ++ (← fileArtifactChecks) ++
-    (← githubLinkChecks) ++ (← sessionChecks) ++ (← jwksRefreshChecks))
+    (← githubLinkChecks) ++ (← sessionChecks) ++ (← jwksRefreshChecks) ++
+    (← sizeLimitChecks))
 
 end Taxis.Tests

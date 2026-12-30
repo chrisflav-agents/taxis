@@ -31,6 +31,15 @@ Changes that affect API clients, operators or deployments. Most recent first.
 - **`POST /auth/dev-login` and `POST /auth/password-login` no longer return `token`.** The session
   is carried by the `HttpOnly` cookie they set; the body is `{actor}`.
 
+- **List endpoints answer bounded pages.** `GET /issues` returns at most 1000 issues per request
+  (the default, when no `limit` is given); `GET /me/notifications` at most 500;
+  `GET /issues/index` without `q` at most 5000 (it now also takes `offset`) and at most 1000
+  `ids`. A full page carries `X-Next-Offset`, the `offset` of the next one. The MCP
+  `taxis_list_issues` tool returns 100 issues unless asked for more. `GET /graph` draws at most
+  20000 issues and says `truncated` when there were more. The command-line client pages through
+  `/issues` itself.
+- **`POST /repo-graph/refresh` needs an administrator.**
+
 ### Fixed
 
 - Checks are evaluated outside the database write lock: a slow check endpoint no longer delays

@@ -276,6 +276,9 @@ export interface GraphNode {
 
 export interface GraphData {
   nodes: GraphNode[];
+  /** The server draws at most a fixed number of nodes (the most recently updated); true when
+   *  there were more. */
+  truncated?: boolean;
 }
 
 /** Who you are and how you could sign in — one answer to what the top bar needs, where `/me` and

@@ -76,9 +76,15 @@ private def decode [FromJson α] (j : Json) : Except String α := FromJson.fromJ
 
 /-! ## Issues -/
 
+/-- How many issues `listIssues` asks for per request when it reads them all: the most the server
+    answers in one page. -/
+def issuePageSize : Nat := 1000
+
 /-- `GET /issues`, optionally filtered. `parent` keeps only the direct children of that issue,
-    `assignee` only the issues assigned to that actor. -/
-def listIssues (cfg : Config) (state : Option IssueState := none) (label : Option LabelId := none)
+    `assignee` only the issues assigned to that actor. Without a `limit` every matching issue is
+    returned, read a page of `issuePageSize` at a time, since the server answers one page per
+    request. -/
+partial def listIssues (cfg : Config) (state : Option IssueState := none) (label : Option LabelId := none)
     (q : Option String := none) (limit : Option Nat := none) (offset : Option Nat := none)
     (parent : Option IssueId := none) (assignee : Option ActorId := none) :
     IO (Except String (Array Issue)) := do
@@ -88,11 +94,20 @@ def listIssues (cfg : Config) (state : Option IssueState := none) (label : Optio
   if let some q := q then params := params.push ("q", q)
   if let some p := parent then params := params.push ("parent", toString p.val)
   if let some a := assignee then params := params.push ("assignee", toString a.val)
-  if let some n := limit then params := params.push ("limit", toString n)
-  if let some n := offset then params := params.push ("offset", toString n)
-  match ← get cfg "/issues" params with
-  | .error e => return .error e
-  | .ok j => return decode j
+  let page (lim off : Nat) : IO (Except String (Array Issue)) := do
+    match ← get cfg "/issues" (params ++ #[("limit", toString lim), ("offset", toString off)]) with
+    | .error e => return .error e
+    | .ok j => return decode j
+  match limit with
+  | some n => page n (offset.getD 0)
+  | none =>
+    let rec go (off : Nat) (acc : Array Issue) : IO (Except String (Array Issue)) := do
+      match ← page issuePageSize off with
+      | .error e => return .error e
+      | .ok rows =>
+        if rows.size < issuePageSize then return .ok (acc ++ rows)
+        else go (off + rows.size) (acc ++ rows)
+    go (offset.getD 0) #[]
 
 /-- `POST /issues`. -/
 def createIssue (cfg : Config) (input : IssueInput) : IO (Except String Issue) := do
