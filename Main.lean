@@ -22,6 +22,8 @@ def serveMain (args : List String) : IO Unit := do
   -- still the only warning anyone gets before wondering why a setting had no effect.
   for key in loaded.unknown do
     IO.eprintln s!"[taxis] {source}: '{key}' is not a setting"
+  for msg in loaded.deprecated do
+    IO.eprintln s!"[taxis] deprecated: {msg}"
   let config := { loaded.config with
     verbose := loaded.config.verbose || args.contains "--verbose" || args.contains "-v" }
   -- Consumed here, then dropped: the file-store configuration carries store credentials, and
@@ -47,8 +49,6 @@ def serveMain (args : List String) : IO Unit := do
     if p.legacyGoogle then
       IO.println "[taxis] [auth.google] is deprecated — it works as an OpenID Connect provider named \"google\"; see the README to move it to [[auth.oidc]]"
   IO.println s!"[taxis] github oauth: {if config.githubConfigured then s!"configured, redirect URI {config.publicBaseUrl}/auth/github/callback" else "NOT configured (set auth.github.clientId/clientSecret)"}"
-  if config.centralPassword.isSome then
-    IO.println "[taxis] password login: enabled"
   -- Said at boot, with the membership counted, because the failure this setting has is silent from
   -- the inside: an administrator is admitted by `mayReadGroups` whatever the groups hold, so the
   -- operator who just turned it on is exactly the person who cannot tell that the group is empty.

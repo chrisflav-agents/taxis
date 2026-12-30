@@ -23,7 +23,7 @@ would sign the victim in as themselves. So the login also sets a random binding 
 honoured in the browser that holds it. The cookie is fresh for every sign-in started.
 
 **Linking.** `POST /auth/oidc/<name>/link` links the provider account to the signed-in actor
-instead of signing in. It is how an account that signs in some other way (GitHub, the password)
+instead of signing in. It is how an account that signs in some other way (GitHub)
 gains an OpenID Connect identity, and a link is a lasting way into the account, so it is held to
 more than a sign-in:
 - only the browser session counts, never an API token: a token is a bot's credential, or a

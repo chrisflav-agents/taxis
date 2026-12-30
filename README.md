@@ -22,7 +22,7 @@ taxis is an extensible issue tracker built in Lean 4, with a REST API backend an
 ## Concepts
 
 - **Actors** — people or bots; they authenticate through a linked OpenID Connect account (pyle,
-  Google, …), a linked GitHub account, the shared password, or an API token. An actor flagged as a **bot** is shown with a 🤖 marker wherever its name appears.
+  Google, …), a linked GitHub account, or an API token. An actor flagged as a **bot** is shown with a 🤖 marker wherever its name appears.
 - **Groups** — sets of actors used as a visibility filter. An issue restricted to some groups is
   hidden from everyone outside them, and so is everything filed under it: visibility is inherited
   down the parent relation, so an issue is visible only if it and every one of its ancestors is.
@@ -126,7 +126,6 @@ repoDepsTtl = 3600                        # repository dependency cache, in seco
 trustedProxies = []                       # reverse proxies whose X-Forwarded-For is believed
 
 [auth]
-password = "…"                            # central login password; enables password sign-in
 adminEmails = ["you@example.com"]         # granted admin on login (bootstrap)
 devLogin = false                          # enables POST /api/auth/dev-login — never in production
 private = false                           # nothing readable without a session — see Private mode
@@ -179,7 +178,6 @@ shell or placed in a `.env` file in the working directory; the full order is env
 | `ISSUES_FRONTEND_DIR` | `frontendDir` | Directory of built frontend assets |
 | `ISSUES_BASE_URL` | `baseUrl` | Public URL (used for the OAuth redirects) |
 | `ISSUES_TRUSTED_PROXIES` | `trustedProxies` | Reverse proxies (addresses or CIDR ranges) whose `X-Forwarded-For` is believed — comma-separated in the variable, a list in the file. Empty ignores the header |
-| `ISSUES_CENTRAL_PASSWORD` | `auth.password` | Central login password; when set, password login is enabled |
 | `ISSUES_ADMIN_EMAILS` | `auth.adminEmails` | Emails granted admin on login — comma-separated in the variable, a list in the file |
 | `ISSUES_DEV_LOGIN` | `auth.devLogin` | Enables `POST /api/auth/dev-login` for local use |
 | `ISSUES_PRIVATE` | `auth.private` | Private mode: reads require a session too, not just writes |
@@ -203,6 +201,14 @@ configuring it with an empty id — which is what makes the `${VAR:-}` placehold
 When neither an OpenID Connect provider nor GitHub OAuth is configured the API is open (single-user/local mode); when
 either is, write operations require an authenticated session, and managing actors, groups, and
 labels (plus running imports) additionally requires an **admin** actor.
+
+Sign-in goes through an OpenID Connect provider or GitHub only (and `auth.devLogin` for local
+development). The former shared-password sign-in has been removed: a configuration that still sets
+`auth.password` or `ISSUES_CENTRAL_PASSWORD` starts with a deprecation warning and the setting has
+no effect — except that a private instance with no other sign-in method refuses to start, as any
+private instance without one does. An actor created through the password keeps its email, so it is
+reached again by signing in with a provider that links by verified email (see
+[Connecting an account to an actor](#connecting-an-account-to-an-actor)).
 
 What a reader sees of *other* actors — from `GET /api/actors`, `GET /api/actors/:id`, an issue's
 `assignedActors` and the MCP tool `taxis_list_actors` — depends on who is asking. Anonymous
@@ -395,8 +401,8 @@ rather than as a list of what it covers.
 ### Restricting to a group
 
 `auth.private` on its own means *any* actor who can sign in may read. That is already the whole
-answer when the sign-in method is itself the gate — a `auth.password` shared with a small team, or
-a Google Workspace nobody outside the company has an account in.
+answer when the sign-in method is itself the gate — say, a Google Workspace nobody outside the
+company has an account in.
 
 When it is not — with Google or GitHub sign-in, anyone at all can authenticate — name a group:
 
@@ -597,7 +603,7 @@ served at **`/docs`**, backed by the OpenAPI spec at `GET /api/openapi.json`.
   `GET /auth/oidc/:name/callback`, `GET /auth/google/login` and `GET /auth/google/callback` (for the
   deprecated `[auth.google]`), `GET /auth/github/login`,
   `GET /auth/github/callback`, `POST /auth/logout`, `POST /auth/dev-login`,
-  `POST /auth/password-login`, `GET /me`, `GET /session` (the current actor — `null` when signed
+  `GET /me`, `GET /session` (the current actor — `null` when signed
   out — plus which sign-in methods are configured, `oidcProviders` among them as
   `{name, label, loginPath}`; one request for what the top bar needs)
 
