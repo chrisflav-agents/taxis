@@ -54,6 +54,16 @@ def getActorByEmail (db : Conn) (email : String) : IO (Option Actor) := do
   | none => pure none
   | some r => some <$> r.toActor db
 
+/-- The actor whose email is `email` ignoring ASCII case — the comparison an email address from a
+    sign-in provider is matched under, since providers do not preserve the case it was registered
+    in. The lowest id wins if several differ only by case. -/
+def getActorByEmailIgnoringCase (db : Conn) (email : String) : IO (Option Actor) := do
+  let rows ← (← db query!"SELECT id, email, display_name, github_id, admin, bot FROM actors
+    WHERE lower(email) = lower({email}) ORDER BY id LIMIT 1" as ActorRow).toArray
+  match rows[0]? with
+  | none => pure none
+  | some r => some <$> r.toActor db
+
 /-- Link a GitHub user id to an existing actor. -/
 def linkGithubId (db : Conn) (id : ActorId) (githubId : String) : IO Unit := do
   db exec!"UPDATE actors SET github_id = {githubId} WHERE id = {id}"

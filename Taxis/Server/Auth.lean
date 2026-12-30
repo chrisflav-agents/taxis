@@ -114,14 +114,26 @@ def githubLoginH (ctx : AppContext) : ApiM ApiResponse := do
     let secure := ctx.config.publicBaseUrl.startsWith "https"
     redirect s!"{githubAuthEndpoint}?{params}" (some (githubStateCookie state secure))
 
-/-- Upsert the actor for an authenticated GitHub identity, creating or linking as needed. -/
-private def upsertGithubActor (db : Db.Conn) (githubId email name : String) : IO Actor := do
+/-- The actor for an authenticated GitHub identity: the one already linked to it, else a new one.
+
+    An actor that already has the account's email address (compared ignoring case) is linked only
+    when `linkVerifiedEmail` (`auth.github.linkVerifiedEmail`) allows it. Otherwise the sign-in is
+    refused: the address belongs to someone who has not yet shown that this GitHub account is
+    theirs, and creating a second actor with the same address would split one person in two. -/
+def upsertGithubActor (db : Db.Conn) (githubId email name : String) (linkVerifiedEmail : Bool) :
+    IO (Except String Actor) := do
   match ← Db.getActorByGithubId db githubId with
-  | some a => pure a
+  | some a => pure (.ok a)
   | none =>
-    match ← Db.getActorByEmail db email with
-    | some a => Db.linkGithubId db a.id githubId; pure { a with githubId := some githubId }
-    | none => Db.createActor db { email, displayName := name, githubId := some githubId }
+    match ← Db.getActorByEmailIgnoringCase db email with
+    | some a =>
+      if linkVerifiedEmail then
+        Db.linkGithubId db a.id githubId
+        pure (.ok { a with githubId := some githubId })
+      else
+        pure (.error s!"an account with the address {email} already exists. Sign in the way you \
+          did before, or ask an administrator")
+    | none => .ok <$> Db.createActor db { email, displayName := name, githubId := some githubId }
 
 /-- Pick a usable address from `GET /user/emails`'s response: the verified primary address, or
     else the first verified one (`GET /user` should always have exactly one primary, but a
@@ -179,11 +191,16 @@ def githubCallbackH (ctx : AppContext) (req : Req) : ApiM ApiResponse := do
         | some e => pure e
         | none => fail (.unauthorized "GitHub account has no verified email")
   let actor ← ctx.dbM (fun db => do
-    let a ← upsertGithubActor db githubId email name
-    -- Bootstrap: configured admin emails are granted admin on login.
-    if ctx.config.adminEmails.contains a.email && !a.admin then
-      Db.setActorAdmin db a.id true
-    pure a)
+    match ← upsertGithubActor db githubId email name ctx.config.githubLinkVerifiedEmail with
+    | .error e => pure (Except.error e)
+    | .ok a =>
+      -- Bootstrap: configured admin emails are granted admin on login.
+      if ctx.config.adminEmails.contains a.email && !a.admin then
+        Db.setActorAdmin db a.id true
+      pure (Except.ok a))
+  let actor ← match actor with
+    | .ok a => pure a
+    | .error e => fail (.forbidden e)
   let token ← liftIO randomToken
   ctx.dbM (fun db => Db.createSession db token actor.id sessionTtl)
   pure { status := .found, body := Json.mkObj [],

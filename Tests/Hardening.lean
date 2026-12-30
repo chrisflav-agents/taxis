@@ -218,7 +218,36 @@ def fileArtifactChecks : IO (List (String × Bool)) := do
           (Json.mkObj [("filename", "x"), ("issue", 4242)]) with
       | .error (.notFound _) => true | _ => false)]
 
+/-! ## GitHub sign-in links by email only when configured to -/
+
+def githubLinkChecks : IO (List (String × Bool)) := do
+  let ctx ← freshContext "github-link"
+  let existing ← ctx.withDb (createActor · { email := "Alice@Example.org", displayName := "Alice" })
+  let before := (← ctx.withRead listActors).size
+  let refused ← ctx.withDb (upsertGithubActor · "101" "alice@example.org" "alice" false)
+  let after := (← ctx.withRead listActors).size
+  let linked ← ctx.withDb (upsertGithubActor · "101" "alice@example.org" "alice" true)
+  -- Once linked, the GitHub id finds the actor whatever the setting.
+  let again ← ctx.withDb (upsertGithubActor · "101" "alice@example.org" "alice" false)
+  let fresh ← ctx.withDb (upsertGithubActor · "202" "bob@example.org" "bob" false)
+  let path : System.FilePath := "/tmp/taxis-hardening-github.toml"
+  IO.FS.writeFile path "[auth.github]\nclientId = \"x\"\nclientSecret = \"y\"\nlinkVerifiedEmail = true\n"
+  let loaded ← Config.load (some path) "/tmp/taxis-hardening-github.env.absent"
+  pure [
+    ("github sign-in: an existing email is not linked by default", refused matches .error _),
+    ("github sign-in: nor is a second actor created for it",
+      before == after),
+    ("github sign-in: with linkVerifiedEmail it links, ignoring case",
+      match linked with | .ok a => a.id == existing.id | .error _ => false),
+    ("github sign-in: a linked account signs in as its actor",
+      match again with | .ok a => a.id == existing.id | .error _ => false),
+    ("github sign-in: a new address gets a new actor",
+      match fresh with | .ok a => a.id != existing.id && a.email == "bob@example.org" | .error _ => false),
+    ("github sign-in: linking is off unless configured", !({} : Config).githubLinkVerifiedEmail),
+    ("github sign-in: auth.github.linkVerifiedEmail is read", loaded.config.githubLinkVerifiedEmail)]
+
 def hardeningChecks : IO (List (String × Bool)) := do
-  pure ((← checkRunChecks) ++ (← checkCredentialChecks) ++ (← fileArtifactChecks))
+  pure ((← checkRunChecks) ++ (← checkCredentialChecks) ++ (← fileArtifactChecks) ++
+    (← githubLinkChecks))
 
 end Taxis.Tests

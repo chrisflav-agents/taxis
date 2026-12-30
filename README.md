@@ -189,6 +189,7 @@ shell or placed in a `.env` file in the working directory; the full order is env
 | `ISSUES_GOOGLE_CLIENT_SECRET` | `auth.google.clientSecret` | Deprecated: its client secret |
 | `ISSUES_GITHUB_CLIENT_ID` | `auth.github.clientId` | GitHub OAuth App client id; when set, mutations require auth |
 | `ISSUES_GITHUB_CLIENT_SECRET` | `auth.github.clientSecret` | GitHub OAuth App client secret |
+| `ISSUES_GITHUB_LINK_VERIFIED_EMAIL` | `auth.github.linkVerifiedEmail` | Link a GitHub sign-in to the existing actor with the same email (default `false`: refused) |
 | `ISSUES_GITHUB_TOKEN` | `github.token` | Token for GitHub API calls (import, CI checks) — unrelated to the OAuth App above |
 | `ISSUES_CHECK_INTERVAL` | `checkInterval` | Background check-sweep interval in seconds (`0` disables) |
 | `ISSUES_REPO_DEPS_TTL` | `repoDepsTtl` | How long resolved repository dependencies stay cached, in seconds (`0` disables caching) |
@@ -358,6 +359,11 @@ sign-in whose verified email is listed.
 Login requests the `read:user user:email` scopes. If the account's primary email isn't public, the
 server falls back to `GET /user/emails` and uses the verified primary address from there instead —
 either way, sign-in needs *some* verified email on the GitHub account.
+
+A first GitHub sign-in whose email matches an actor that already exists (compared ignoring case) is
+refused unless `auth.github.linkVerifiedEmail = true` (`ISSUES_GITHUB_LINK_VERIFIED_EMAIL`), in
+which case it is linked to that actor — the same choice `linkVerifiedEmail` makes for an OpenID
+Connect provider.
 
 GitHub's OAuth is not OpenID Connect (it issues no ID token), so it stays a sign-in method of its
 own. An account that signs in with GitHub can link an OpenID Connect provider from the account
