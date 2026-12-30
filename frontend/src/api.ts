@@ -236,11 +236,6 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ email, displayName }),
     }),
-  passwordLogin: (email: string, password: string) =>
-    req<{ actor: Actor }>("/auth/password-login", {
-      method: "POST",
-      body: JSON.stringify({ email, password }),
-    }),
   logout: () => req<{ ok: boolean }>("/auth/logout", { method: "POST" }),
 
   plugins: () => req<Plugins>("/plugins"),

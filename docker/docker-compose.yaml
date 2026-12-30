@@ -18,8 +18,6 @@ services:
       ISSUES_BASE_URL: ${ISSUES_BASE_URL:-http://localhost:8080}
       # Comma-separated emails granted admin on first login.
       ISSUES_ADMIN_EMAILS: ${ISSUES_ADMIN_EMAILS:-}
-      # Set to enable single-password sign-in instead of/alongside Google/GitHub OAuth.
-      ISSUES_CENTRAL_PASSWORD: ${ISSUES_CENTRAL_PASSWORD:-}
       # OpenID Connect providers (pyle, Google, …) as a JSON array — see the README.
       ISSUES_OIDC: ${ISSUES_OIDC:-}
       # Deprecated: Google sign-in, read as an OpenID Connect provider named "google".

@@ -1,8 +1,18 @@
 # Changelog
 
-Changes that affect API clients, operators or deployments. Most recent first.
+Notable changes to taxis. Breaking changes are marked **BREAKING** or listed under "Changed — may
+need action".
 
 ## Unreleased
+
+### Removed
+
+- **BREAKING**: the shared-password sign-in. `POST /auth/password-login` is gone, the "Sign in with
+  Password" button with it, and `/session` and `/health` no longer report `centralPasswordEnabled`.
+  Sign-in goes through an OpenID Connect provider (`[[auth.oidc]]`) or GitHub (`[auth.github]`).
+  A configuration that still sets `auth.password` or `ISSUES_CENTRAL_PASSWORD` keeps starting, with
+  a deprecation warning, and the setting has no effect; a private instance whose only sign-in
+  method was the password now refuses to start until another one is configured.
 
 ### Changed — may need action
 
@@ -28,8 +38,8 @@ Changes that affect API clients, operators or deployments. Most recent first.
   removed by the migration.
 - **On https the session cookie is named `__Host-issues_session`** (it was `issues_session`, which
   remains the name over plain http). Scripts that send the cookie by name need the new one.
-- **`POST /auth/dev-login` and `POST /auth/password-login` no longer return `token`.** The session
-  is carried by the `HttpOnly` cookie they set; the body is `{actor}`.
+- **`POST /auth/dev-login` no longer returns `token`.** The session is carried by the `HttpOnly`
+  cookie it sets; the body is `{actor}`.
 
 - **List endpoints answer bounded pages.** `GET /issues` returns at most 1000 issues per request
   (the default, when no `limit` is given); `GET /me/notifications` at most 500;

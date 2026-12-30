@@ -182,7 +182,7 @@ private def paths : Json := obj [
     [("200", jsonResp "Actor" (ref "Actor")), ("401", emptyResp "Not authenticated")])]),
   ("/session", obj [("get", operation "Auth" "The current actor (null when signed out), which sign-in methods are configured, and whether you may read this instance" [] none
     [("200", jsonResp "Session" (schemaObj [("actor", nullable "object"),
-      ("centralPasswordEnabled", typ "boolean"), ("oidcProviders", arrayOf (ref "OidcProvider")),
+      ("oidcProviders", arrayOf (ref "OidcProvider")),
       ("googleEnabled", typ "boolean"),
       ("githubEnabled", typ "boolean"), ("private", typ "boolean"),
       ("canRead", typ "boolean")]))])]),
@@ -209,9 +209,6 @@ private def paths : Json := obj [
     [("200", emptyResp "Logged out")])]),
   ("/auth/dev-login", obj [("post", operation "Auth" "Development-only email login (gated by auth.devLogin / ISSUES_DEV_LOGIN)"
     [] (some (jsonBody (schemaObj [("email", typ "string"), ("displayName", typ "string")] ["email"])))
-    [("200", jsonResp "Session" (schemaObj [("actor", ref "Actor")]))])]),
-  ("/auth/password-login", obj [("post", operation "Auth" "Central password login (gated by ISSUES_CENTRAL_PASSWORD)"
-    [] (some (jsonBody (schemaObj [("email", typ "string"), ("password", typ "string")] ["email", "password"])))
     [("200", jsonResp "Session" (schemaObj [("actor", ref "Actor")]))])]),
 
   ("/actors", obj [

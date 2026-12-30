@@ -36,9 +36,6 @@ trustedProxies = []
 verbose = false
 
 [auth]
-# Single shared password for signing in, instead of (or alongside) OAuth. Unset disables it.
-# password = "…"
-
 # Emails granted admin the first time they sign in, to bootstrap the first administrator.
 adminEmails = []
 
@@ -50,7 +47,7 @@ devLogin = false
 # list, the API reference, all of it. Off, only writes need one and anyone may read.
 #
 # The server refuses to start with this set and no way to sign in (see [[auth.oidc]],
-# [auth.github] or the password above), since every route would answer 401 for ever.
+# or [auth.github]), since every route would answer 401 for ever.
 private = false
 
 # Who may read a private instance, by taxis group name. Empty (the default) means every

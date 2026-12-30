@@ -5,7 +5,7 @@ import Taxis.Domain.Ids
 
 An actor is someone assigned to or responsible for an issue (a human or a bot). People sign in
 through an OpenID Connect identity linked to their actor (`Identity`, any number per actor), a
-linked GitHub account (`githubId`), the shared password, or — bots — an API token. A group is a
+linked GitHub account (`githubId`), or — bots — an API token. A group is a
 collection of actors used as a visibility/permission filter.
 -/
 

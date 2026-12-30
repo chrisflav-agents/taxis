@@ -286,7 +286,6 @@ export interface GraphData {
  *  and not an error. */
 export interface Session {
   actor: Actor | null;
-  centralPasswordEnabled: boolean;
   /** The OpenID Connect providers to offer, Google among them when it is configured. */
   oidcProviders: OidcProviderInfo[];
   /** Deprecated: whether one of `oidcProviders` is Google. */
