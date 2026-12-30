@@ -638,9 +638,29 @@ def clientPagingChecks : IO (List (String × Bool)) := do
       (ids capped).size == Client.issuePageSize + 100),
     ("client paging: offset and limit near the end", (ids tail).size == 3)]
 
+/-! ## The OpenAPI document describes the bounds -/
+
+def openApiChecks : List (String × Bool) :=
+  let path (p : String) : Json :=
+    (OpenApi.spec.getObjValD "paths").getObjValD p
+  let params (p m : String) : String := (((path p).getObjValD m).getObjValD "parameters").compress
+  let ok200 (p m : String) : Json := ((((path p).getObjValD m).getObjValD "responses").getObjValD "200")
+  [("openapi: upload-url takes an issue",
+      mentions ((path "/filestores/{name}/upload-url").compress) "\"issue\""),
+   ("openapi: the index takes offset and names its 5000 cap",
+      mentions (params "/issues/index" "get") "\"offset\"" && mentions (path "/issues/index").compress "5000"),
+   ("openapi: list pages carry X-Next-Offset",
+      mentions (ok200 "/issues" "get").compress "X-Next-Offset"
+        && mentions (ok200 "/issues/index" "get").compress "X-Next-Offset"),
+   ("openapi: /issues names its default limit", mentions (params "/issues" "get") "1000 when not given"),
+   ("openapi: the graph schema has truncated",
+      mentions (((OpenApi.spec.getObjValD "components").getObjValD "schemas").getObjValD "Graph").compress "truncated"),
+   ("openapi: repo-graph refresh documents 403",
+      ((((path "/repo-graph/refresh").getObjValD "post").getObjValD "responses").getObjVal? "403").isOk)]
+
 def hardeningChecks : IO (List (String × Bool)) := do
   pure ((← checkRunChecks) ++ (← checkOrderingChecks) ++ (← checkCredentialChecks) ++ (← fileArtifactChecks) ++ (← emailCaseChecks) ++
     (← githubLinkChecks) ++ (← sessionChecks) ++ (← jwksRefreshChecks) ++
-    (← sizeLimitChecks) ++ (← urlSegmentChecks) ++ (← headerChecks) ++ (← clientPagingChecks))
+    (← sizeLimitChecks) ++ (← urlSegmentChecks) ++ (← headerChecks) ++ (← clientPagingChecks) ++ openApiChecks)
 
 end Taxis.Tests
