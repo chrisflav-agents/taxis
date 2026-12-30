@@ -123,7 +123,7 @@ def githubPrStatusEvaluate (_db : Db.Conn) (_config : Json) (_issue : Issue) (ar
       | none => return (.error, some s!"could not parse a GitHub PR url from '{url}'")
       | some (owner, repo, number) =>
         let parts : Except String (String × String × String) := do
-          if !number.all Char.isDigit then throw s!"invalid pull request number: '{number}'"
+          if number.isEmpty || !number.all Char.isDigit then throw s!"invalid pull request number: '{number}'"
           pure (← Http.urlSegment "owner" owner, ← Http.urlSegment "repository" repo, number)
         let (owner, repo, number) ← match parts with
           | .ok p => pure p

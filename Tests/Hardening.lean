@@ -607,11 +607,17 @@ def urlSegmentChecks : IO (List (String × Bool)) := do
   let pr ← Plugins.githubPrStatusEvaluate db .null default
     #[{ id := ⟨1⟩, kind := "github-pr",
         payload := Json.mkObj [("url", "https://github.com/o/r/pull/1%2F..%2F..%2Fuser")] }]
+  let prEmpty ← Plugins.githubPrStatusEvaluate db .null default
+    #[{ id := ⟨1⟩, kind := "github-pr", payload := Json.mkObj [("url", "https://github.com/o/r/pull/")] }]
+  let prQuery ← Plugins.githubPrStatusEvaluate db .null default
+    #[{ id := ⟨1⟩, kind := "github-pr", payload := Json.mkObj [("url", "https://github.com/o/r/pull/?x=1")] }]
   let imp ← Import.fetchGithubIssues "o" "../../user" "open"
   let impState ← Import.fetchGithubIssues "o" "r" "open&x=1"
   let gdoc ← Import.fetchGoogleDocText "../../about" "token"
   let file ← Plugins.githubFetchFile { canonical := "github.com/o/r", host := "github.com", owner := "o", name := "r", url := "https://github.com/o/r" } "../secret"
   pure [
+    ("url segments: an empty pull request number is refused",
+      prEmpty.1 == .error && prQuery.1 == .error),
     ("url segments: a plain name is kept", ok (Http.urlSegment "owner" "leanprover") "leanprover"),
     ("url segments: other characters are escaped", ok (Http.urlSegment "owner" "a b?#") "a%20b%3F%23"),
     ("url segments: '..' is refused", refused (Http.urlSegment "owner" "..")),
