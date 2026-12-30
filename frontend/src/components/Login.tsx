@@ -2,7 +2,6 @@ import { useState, useEffect, useRef } from "react";
 import type { Actor, Identity, Session } from "../types";
 import { api } from "../api";
 import { ActorName } from "./ActorName";
-import { Modal } from "./Modal";
 
 // Everything that belongs to *you* rather than to the work: your tokens, the admin screens if you
 // have them, the API reference, and signing out. These used to sit in the main nav next to Issues
@@ -65,8 +64,8 @@ function AccountMenu({ me, auth, onChange }: { me: Actor; auth: Session | null; 
             <div className="faint small">{me.email}</div>
           </div>
           <a role="menuitem" href="#/tokens" onClick={() => setOpen(false)}>API tokens</a>
-          {/* Linking another sign-in to this account: how an account that signs in with GitHub or
-              the password gains an OpenID Connect identity, and so a way in once those are gone. */}
+          {/* Linking another sign-in to this account: how an account that signs in with GitHub
+              gains an OpenID Connect identity, and so a way in once that is gone. */}
           {identities.map((i) => (
             <div key={`${i.issuer} ${i.subject}`} className="account-identity small" title={`${i.issuer} — ${i.subject}`}>
               <span className="faint">
@@ -95,16 +94,12 @@ function AccountMenu({ me, auth, onChange }: { me: Actor; auth: Session | null; 
 // The sign-in buttons themselves, without the bar around them — the same set is offered in the top
 // bar of an open instance and in the middle of the page of a private one, and two copies would
 // drift the moment a fourth method is added.
-function SignInButtons({ auth, onChange, primary }: {
-  auth: Session | null; onChange: () => void; primary?: boolean;
-}) {
-  const [showPasswordForm, setShowPasswordForm] = useState(false);
+function SignInButtons({ auth, primary }: { auth: Session | null; primary?: boolean }) {
   const [signInError, setSignInError] = useState<string | null>(null);
   // On the full-page gate these buttons are the only thing to do, so the first one leads.
   const cls = (first: boolean) => (primary && first ? "primary" : undefined);
   const providers = auth?.oidcProviders ?? [];
   const github = !!auth?.githubEnabled;
-  const password = !!auth?.centralPasswordEnabled;
 
   return (
     <>
@@ -121,19 +116,6 @@ function SignInButtons({ auth, onChange, primary }: {
       ))}
       {signInError && <div className="error small">{signInError}</div>}
       {github && <a href={api.githubLoginUrl}><button className={cls(providers.length === 0)}>Sign in with GitHub</button></a>}
-      {password && (
-        <button className={cls(providers.length === 0 && !github)} onClick={() => setShowPasswordForm(true)}>
-          Sign in with Password
-        </button>
-      )}
-      {showPasswordForm && (
-        <Modal title="Sign in with Password" onClose={() => setShowPasswordForm(false)}>
-          <PasswordLoginForm
-            onCancel={() => setShowPasswordForm(false)}
-            onDone={() => { setShowPasswordForm(false); onChange(); }}
-          />
-        </Modal>
-      )}
     </>
   );
 }
@@ -142,7 +124,7 @@ export function LoginBar({ me, auth, onChange }: { me: Actor | null; auth: Sessi
   if (me) return <AccountMenu me={me} auth={auth} onChange={onChange} />;
   return (
     <div className="row">
-      <SignInButtons auth={auth} onChange={onChange} />
+      <SignInButtons auth={auth} />
     </div>
   );
 }
@@ -177,32 +159,10 @@ export function AccessGate({ auth, onChange }: { auth: Session; onChange: () => 
           <h2 style={{ marginTop: 0 }}>This tracker is private</h2>
           <p className="muted">Sign in to continue.</p>
           <div className="row" style={{ justifyContent: "center" }}>
-            <SignInButtons auth={auth} onChange={onChange} primary />
+            <SignInButtons auth={auth} primary />
           </div>
         </>
       )}
     </div>
-  );
-}
-
-function PasswordLoginForm({ onCancel, onDone }: { onCancel: () => void; onDone: () => void }) {
-  const [email, setEmail] = useState("");
-  const [password, setPassword] = useState("");
-
-  const submit = () => api.passwordLogin(email, password).then(onDone).catch(e => alert(String(e)));
-
-  return (
-    <form onSubmit={e => { e.preventDefault(); submit(); }}>
-      <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-        <input type="email" placeholder="Email" value={email} autoFocus
-          onChange={e => setEmail(e.target.value)} />
-        <input type="password" placeholder="Password" value={password}
-          onChange={e => setPassword(e.target.value)} />
-        <div className="row" style={{ justifyContent: "flex-end" }}>
-          <button type="button" onClick={onCancel}>Cancel</button>
-          <button type="submit" className="primary">Sign In</button>
-        </div>
-      </div>
-    </form>
   );
 }

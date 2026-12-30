@@ -89,8 +89,6 @@ structure Config where
   repoDepsTtlSeconds : Nat := 3600
   /-- Emails that are automatically granted admin on login (bootstrap). -/
   adminEmails : List String := []
-  /-- Central login password; when set, password login is enabled. -/
-  centralPassword : Option String := none
   /-- Enables `POST /api/auth/dev-login`. Development only. -/
   devLogin : Bool := false
   /-- Private mode: the whole instance needs a session, reads included. Off, only writes do.
@@ -246,6 +244,10 @@ private def Sources.str (s : Sources) (env : String) (path : List String) : IO (
   | none => return none
   | some (.str v) => return nonEmpty v
   | some v => s.bad path "a string" v.compress
+
+/-- Whether a setting is given at all, whatever its value. For settings that are no longer read. -/
+private def Sources.present (s : Sources) (env : String) (path : List String) : IO Bool := do
+  return (← s.envValue env).isSome || (tomlAt? s.toml path).isSome
 
 private def Sources.nat (s : Sources) (env : String) (path : List String) : IO (Option Nat) := do
   if let some v ← s.envValue env then
@@ -456,6 +458,8 @@ structure Config.Loaded where
   path : Option System.FilePath
   /-- Settings the file mentions that the server does not understand. -/
   unknown : Array String
+  /-- Settings that are still accepted but no longer do anything, each with what to do instead. -/
+  deprecated : Array String := #[]
 
 /-- Read the configuration. `configPath` is a file the operator named (`--config`, `ISSUES_CONFIG`)
     and so has to exist; without one, `config.toml` is read if it happens to be there. -/
@@ -492,7 +496,6 @@ def Config.load (configPath : Option System.FilePath := none)
     checkIntervalSeconds := (← s.nat "ISSUES_CHECK_INTERVAL" ["checkInterval"]).getD 0
     repoDepsTtlSeconds := (← s.nat "ISSUES_REPO_DEPS_TTL" ["repoDepsTtl"]).getD 3600
     adminEmails := (← s.strings "ISSUES_ADMIN_EMAILS" ["auth", "adminEmails"]).getD []
-    centralPassword := ← s.str "ISSUES_CENTRAL_PASSWORD" ["auth", "password"]
     devLogin := (← s.bool "ISSUES_DEV_LOGIN" ["auth", "devLogin"]).getD false
     privateMode := (← s.bool "ISSUES_PRIVATE" ["auth", "private"]).getD false
     readGroups := (← s.strings "ISSUES_READ_GROUPS" ["auth", "readGroups"]).getD []
@@ -511,12 +514,20 @@ def Config.load (configPath : Option System.FilePath := none)
   -- written, and it reaches the consent screen before failing, so it would satisfy a guard that
   -- only looked for an id while leaving the instance exactly as unreachable as no sign-in method
   -- at all.
+  -- The shared password is no longer a sign-in method. A configuration that still sets it starts
+  -- (with a warning), since the setting is now merely inert.
+  let passwordSet ← s.present "ISSUES_CENTRAL_PASSWORD" ["auth", "password"]
+  let deprecated := if passwordSet then
+      #["auth.password (ISSUES_CENTRAL_PASSWORD) is no longer supported and is ignored — sign-in \
+         goes through an [[auth.oidc]] provider or [auth.github]; remove the setting"]
+    else #[]
   if config.privateMode && config.oidcProviders.isEmpty && !config.githubConfigured
-      && config.centralPassword.isNone && !config.devLogin then
+      && !config.devLogin then
+    let passwordNote := if passwordSet then " (auth.password is no longer a sign-in method)" else ""
     throw <| IO.userError
-      "auth.private is set but no sign-in method is configured — set auth.password, an \
-       [[auth.oidc]] provider, or auth.github.clientId *and* clientSecret, or \
-       nobody (including you) will be able to reach this instance"
+      s!"auth.private is set but no sign-in method is configured{passwordNote} — set an \
+         [[auth.oidc]] provider, or auth.github.clientId *and* clientSecret, or \
+         nobody (including you) will be able to reach this instance"
   -- `readGroups = []` is a deliberate "no group restriction" and stays legal. `readGroups = [""]`
   -- is an unfilled template variable that would quietly mean the same thing, on the one setting
   -- where "nothing named" opens the instance rather than closing it.
@@ -529,6 +540,7 @@ def Config.load (configPath : Option System.FilePath := none)
   -- plaintext copy of the credentials outlives startup — holds for every caller rather than
   -- depending on `main` remembering to republish a blanked config.
   setCurrentConfig { config with fileStores := none }
-  return { config, path := if read then some tomlPath else none, unknown := unknownKeys toml }
+  return { config, path := if read then some tomlPath else none, unknown := unknownKeys toml,
+           deprecated }
 
 end Taxis

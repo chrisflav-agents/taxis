@@ -6,7 +6,7 @@ import Taxis.Http.Client
 /-!
 # Authentication
 
-GitHub OAuth 2.0 (authorization-code flow), the shared password, and opaque server-side sessions
+GitHub OAuth 2.0 (authorization-code flow) and opaque server-side sessions
 stored in a `HttpOnly` cookie. OpenID Connect providers — Google among them — are in
 `Taxis.Server.Oidc`. A development-only email login (`auth.devLogin`) is provided for local use
 and tests, so the session/visibility machinery can be exercised without a real provider.
@@ -223,7 +223,6 @@ def meH (req : Req) : ApiM ApiResponse := do
 def sessionH (ctx : AppContext) (req : Req) : ApiM ApiResponse := do
   ok (Json.mkObj [
     ("actor", match req.actor with | some a => toJson a | none => Json.null),
-    ("centralPasswordEnabled", Json.bool ctx.config.centralPassword.isSome),
     ("oidcProviders", oidcProvidersJson ctx.config),
     ("googleEnabled", Json.bool ctx.config.googleConfigured),
     ("githubEnabled", Json.bool ctx.config.githubConfigured),
@@ -256,37 +255,6 @@ def devLoginH (ctx : AppContext) (req : Req) : ApiM ApiResponse := do
     let a ← match ← Db.getActorByEmail db input.email with
       | some a => pure a
       | none => Db.createActor db { email := input.email, displayName := input.displayName.getD input.email }
-    if ctx.config.adminEmails.contains a.email && !a.admin then
-      Db.setActorAdmin db a.id true
-      pure { a with admin := true }
-    else pure a)
-  let token ← liftIO randomToken
-  ctx.dbM (fun db => Db.createSession db token actor.id sessionTtl)
-  let secure := ctx.config.publicBaseUrl.startsWith "https"
-  pure { status := .ok, body := Json.mkObj [("token", token), ("actor", toJson actor)],
-         headers := #[("Set-Cookie", sessionCookie token secure)] }
-
-/-- Body of a password login request. -/
-private structure PasswordLogin where
-  email : String
-  password : String
-
-private instance : FromJson PasswordLogin where
-  fromJson? j := do pure {
-    email := ← jsonField? j "email"
-    password := ← jsonField? j "password" }
-
-/-- Central password login, gated by `ISSUES_CENTRAL_PASSWORD`. -/
-def passwordLoginH (ctx : AppContext) (req : Req) : ApiM ApiResponse := do
-  let some centralPassword := ctx.config.centralPassword
-    | fail (.forbidden "password login is disabled")
-  let input ← parseBody PasswordLogin req.body
-  if input.password != centralPassword then
-    fail (.unauthorized "invalid password")
-  let actor ← ctx.dbM (fun db => do
-    let a ← match ← Db.getActorByEmail db input.email with
-      | some a => pure a
-      | none => Db.createActor db { email := input.email, displayName := input.email }
     if ctx.config.adminEmails.contains a.email && !a.admin then
       Db.setActorAdmin db a.id true
       pure { a with admin := true }

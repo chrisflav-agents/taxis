@@ -1593,7 +1593,12 @@ private def oidcEndToEndChecks : IO (List (String × Bool)) := do
     ("/session lists the providers",
       mentions sessText "\"label\":\"Fake\"" && mentions sessText "/auth/oidc/fake/login"),
     ("/session does not leak the client configuration",
-      !mentions sessText "taxis-client" && !mentions sessText "s3cret")]
+      !mentions sessText "taxis-client" && !mentions sessText "s3cret"),
+    ("/session offers no password sign-in", !mentions sessText "centralPassword")]
+  let pwReq : Req := { method := .post, segments := ["auth", "password-login"],
+                       query := fun _ => none, body := "{\"email\":\"a@x.io\",\"password\":\"p\"}" }
+  let pwLogin ← (dispatch ctx pwReq).run
+  out := out ++ [("there is no password sign-in route", pwLogin matches .error (.notFound _))]
   pure out
 
 set_option maxRecDepth 4000 in
@@ -2102,7 +2107,10 @@ def main : IO Unit := do
   check "check interval from file" (c.checkIntervalSeconds == 30)
   check "a zero ttl is kept, not defaulted" (c.repoDepsTtlSeconds == 0)
   check "verbose from file" c.verbose
-  check "password from file" (c.centralPassword == some "hunter2")
+  -- The shared password is no longer a sign-in method; an old file that still sets it starts,
+  -- with a warning instead of an "unknown setting".
+  check "a leftover auth.password is reported as deprecated, not unknown"
+    (loaded.deprecated.size == 1 && !loaded.unknown.contains "auth.password")
   check "admin emails from an array" (c.adminEmails == ["a@x.io", "b@x.io"])
   check "dev login from file" c.devLogin
   check "[auth.google] becomes an OpenID Connect provider"
@@ -2133,7 +2141,7 @@ def main : IO Unit := do
   check "a .env value beats the configuration file"
     (viaDotenv.config.host == "10.0.0.1" && viaDotenv.config.port == 9100)
   check "the configuration file still fills the rest"
-    (viaDotenv.config.centralPassword == some "hunter2")
+    (viaDotenv.config.githubToken == some "ghtok")
   -- A trailing comment in a `.env` used to be swallowed by a silent fallback to the default; now
   -- that a value which does not parse stops startup, it has to come off cleanly.
   IO.FS.writeFile dotenvPath "ISSUES_PORT=9100 # the port\nISSUES_HOST=\"10.0.0.2\" # quoted\n"
@@ -2141,10 +2149,10 @@ def main : IO Unit := do
   check "a trailing comment in a .env is not part of the value"
     (commented.config.port == 9100 && commented.config.host == "10.0.0.2")
   -- ...but a `#` that is part of the value stays part of it, in or out of quotes.
-  IO.FS.writeFile dotenvPath "ISSUES_CENTRAL_PASSWORD=hunter#2\nISSUES_HOST=\"10.0.0.3 # not a comment\"\n"
+  IO.FS.writeFile dotenvPath "ISSUES_GITHUB_TOKEN=hunter#2\nISSUES_HOST=\"10.0.0.3 # not a comment\"\n"
   let hashes ← Config.load (some cfgPath) dotenvPath
   check "a # inside a .env value is kept"
-    (hashes.config.centralPassword == some "hunter#2"
+    (hashes.config.githubToken == some "hunter#2"
       && hashes.config.host == "10.0.0.3 # not a comment")
 
   let loadFails (lines : List String) : IO Bool := do
@@ -2183,22 +2191,29 @@ def main : IO Unit := do
   check "private mode is off by default"
     (!bare.config.privateMode && bare.config.readGroups == [])
 
-  writeCfg ["[auth]", "private = true", "password = \"hunter2\"",
+  writeCfg ["[auth]", "private = true", "devLogin = true",
     "readGroups = [\"staff\", \"contractors\"]"]
   let priv := (← Config.load (some cfgPath) noDotenv).config
   check "private mode from file" priv.privateMode
   check "read groups from an array" (priv.readGroups == ["staff", "contractors"])
   -- The spelling the environment variable is forced into, accepted in the file too, so moving a
   -- `.env` into the configuration file is not also a rewrite.
-  writeCfg ["[auth]", "private = true", "password = \"hunter2\"", "readGroups = \"staff\""]
+  writeCfg ["[auth]", "private = true", "devLogin = true", "readGroups = \"staff\""]
   check "read groups from a comma-separated string"
     ((← Config.load (some cfgPath) noDotenv).config.readGroups == ["staff"])
   -- A private instance with no way in answers 401 to everything and no route can change that: a
   -- broken instance rather than a locked one, so it stops startup like any other unusable setting.
   check "private mode with no way to sign in refuses to start"
     (← loadFails ["[auth]", "private = true"])
-  check "private mode with a password starts"
-    (!(← loadFails ["[auth]", "private = true", "password = \"hunter2\""]))
+  check "a leftover password is not a way to sign in to a private instance"
+    (← loadFails ["[auth]", "private = true", "password = \"hunter2\""])
+  writeCfg ["[auth]", "password = \"hunter2\""]
+  let leftover ← Config.load (some cfgPath) noDotenv
+  check "an open instance with a leftover password starts, with a deprecation warning"
+    (leftover.deprecated.size == 1 && leftover.unknown.isEmpty)
+  writeCfg [""]
+  check "no deprecation warning without the password"
+    ((← Config.load (some cfgPath) noDotenv).deprecated.isEmpty)
   check "private mode with google configured starts"
     (!(← loadFails ["[auth]", "private = true", "", "[auth.google]",
         "clientId = \"g\"", "clientSecret = \"s\""]))
@@ -2218,13 +2233,13 @@ def main : IO Unit := do
   -- `[]` means "no group restriction" deliberately; `[""]` is an unfilled template variable that
   -- would mean the same thing by accident, on the one setting where naming nothing opens up.
   check "an explicitly empty readGroups is allowed"
-    (!(← loadFails ["[auth]", "private = true", "password = \"p\"", "readGroups = []"]))
+    (!(← loadFails ["[auth]", "private = true", "devLogin = true", "readGroups = []"]))
   check "a readGroups of only blanks refuses to start"
-    (← loadFails ["[auth]", "private = true", "password = \"p\"", "readGroups = [\"\"]"])
+    (← loadFails ["[auth]", "private = true", "devLogin = true", "readGroups = [\"\"]"])
   check "a readGroups of only whitespace refuses to start"
-    (← loadFails ["[auth]", "private = true", "password = \"p\"", "readGroups = \"  \""])
+    (← loadFails ["[auth]", "private = true", "devLogin = true", "readGroups = \"  \""])
   check "blanks alongside a real group are still just dropped"
-    (!(← loadFails ["[auth]", "private = true", "password = \"p\"",
+    (!(← loadFails ["[auth]", "private = true", "devLogin = true",
         "readGroups = [\"\", \"staff\"]"]))
   check "a blank readGroups is not an error while the instance is open"
     (!(← loadFails ["[auth]", "readGroups = [\"\"]"]))

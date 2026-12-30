@@ -38,7 +38,7 @@ Reads (`taxis_list_issues`, `taxis_get_issue`, `taxis_list_comments`, `taxis_iss
 `taxis_list_labels`, `taxis_list_actors`, `taxis_whoami`) work without a token when the server is
 running in open (single-user/local) mode — same as the REST API. Writes (`taxis_create_issue`,
 `taxis_update_issue`, `taxis_delete_issue`, `taxis_add_comment`) always need an authenticated
-token once *any* login method (Google, GitHub, or central password) is configured on the server.
+token once *any* login method (an OpenID Connect provider or GitHub) is configured on the server.
 
 ## Configuration
 
