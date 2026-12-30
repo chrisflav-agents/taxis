@@ -37,6 +37,10 @@ structure FieldSpec where
       carry the names of the secret fields that hold a value (`configSecrets`) in place of the
       values, and an edit that leaves one out keeps the stored value (see `mergeSecretConfig`). -/
   secret : Bool := false
+  /-- For a secret field: the other fields the stored value belongs with. An edit that changes any
+      of them must supply the secret again, since the stored one was given for the old values
+      (see `mergeSecretConfig`). -/
+  boundTo : Array String := #[]
 deriving Repr, Inhabited, ToJson
 
 /-- Handler for one artifact `kind`: validates payloads and summarises them. Validation and
@@ -178,8 +182,18 @@ def checkView (c : Check) : IO Json := do
 
 /-- The config an edit of a check stores: `incoming`, except that a secret field it leaves out (or
     sends as `null`) keeps the value in `stored`, since a client never had that value to send back.
-    A secret field sent as `""` is cleared. Other fields are taken from `incoming` as they are. -/
-def mergeSecretConfig (h : CheckHandler) (stored incoming : Json) : Json := Id.run do
+    A secret field sent as `""` is cleared. Other fields are taken from `incoming` as they are.
+
+    A stored secret is kept only while the fields it is bound to (`FieldSpec.boundTo`) are
+    unchanged: an edit that changes one of them and leaves the secret out is rejected, so a
+    credential given for one endpoint is never sent to another one. -/
+def mergeSecretConfig (h : CheckHandler) (stored incoming : Json) : Except String Json := do
+  -- A missing, `null` or blank field counts as empty, so leaving one out is no change from blank.
+  let norm (j : Json) (k : String) : String :=
+    match j.getObjVal? k with
+    | .ok (.str s) => s.trimAscii.toString
+    | .ok .null | .error _ => ""
+    | .ok v => v.compress
   let mut out := incoming
   for f in h.fields do
     unless f.secret do continue
@@ -187,6 +201,13 @@ def mergeSecretConfig (h : CheckHandler) (stored incoming : Json) : Json := Id.r
     | .ok (.str ""), _ =>
       out := match out with | .obj m => .obj (m.erase f.name) | j => j
     | .ok .null, .ok v | .error _, .ok v =>
+      if hasValue stored f.name then
+        let changed := f.boundTo.filter (fun k => norm stored k != norm incoming k)
+        unless changed.isEmpty do
+          let names := ", ".intercalate (changed.toList.map fun k =>
+            ((h.fields.find? (·.name == k)).map (·.label)).getD k)
+          throw s!"'{f.label}' must be entered again when {names} changes; the stored value is \
+            not kept for the new settings"
       if let .obj _ := out then out := out.setObjVal! f.name v
     | .ok .null, .error _ =>
       out := match out with | .obj m => .obj (m.erase f.name) | j => j

@@ -135,8 +135,9 @@ def jsonEndpointHandler : CheckHandler where
     { name := "value", label := "Expected value", placeholder := some "ok",
       help := some "Compared against the value at the path (ignored by exists/truthy)" },
     { name := "authValue", label := "Auth credential", placeholder := some "Bearer <token>",
-      help := some "Optional; sent as a request header so the check can reach a protected endpoint",
-      secret := true },
+      help := some "Optional; sent as a request header so the check can reach a protected endpoint. \
+        Must be entered again when the URL or the header name changes",
+      secret := true, boundTo := #["url", "authHeader"] },
     { name := "authHeader", label := "Auth header name", placeholder := some "Authorization",
       help := some "Header the credential is sent under (defaults to Authorization)" }]
   validateConfig := validate

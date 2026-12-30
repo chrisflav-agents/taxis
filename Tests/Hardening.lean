@@ -117,6 +117,24 @@ def checkCredentialChecks : IO (List (String × Bool)) := do
   let editR ← call ctx .patch ["checks", toString checkId] (some a)
     (Json.mkObj [("config", Json.mkObj [("url", Json.str s!"{base}/s.json"), ("path", "auth"),
       ("op", "truthy")])])
+  let keptAfterEdit ← stored ()
+  -- The stored credential belongs with its URL and header name: an edit changing either without
+  -- giving it again is refused, and the stored value is left as it was.
+  let movedR ← call ctx .patch ["checks", toString checkId] (some a)
+    (Json.mkObj [("config", Json.mkObj [("url", Json.str s!"{base}/other.json"), ("path", "auth"),
+      ("op", "truthy")])])
+  let afterMoved ← stored ()
+  let renamedR ← call ctx .patch ["checks", toString checkId] (some a)
+    (Json.mkObj [("config", Json.mkObj [("url", Json.str s!"{base}/s.json"), ("path", "auth"),
+      ("op", "truthy"), ("authHeader", "X-Other")])])
+  -- With the credential given again the same change goes through.
+  let movedWithR ← call ctx .patch ["checks", toString checkId] (some a)
+    (Json.mkObj [("config", Json.mkObj [("url", Json.str s!"{base}/other.json"), ("path", "auth"),
+      ("op", "truthy"), ("authValue", Json.str "Bearer n3w")])])
+  let afterMovedWith ← stored ()
+  let _ ← call ctx .patch ["checks", toString checkId] (some a)
+    (Json.mkObj [("config", Json.mkObj [("url", Json.str s!"{base}/s.json"), ("path", "auth"),
+      ("op", "truthy"), ("authValue", Json.str secret)])])
   let kept ← stored ()
   let clearR ← call ctx .patch ["checks", toString checkId] (some a)
     (Json.mkObj [("config", (kept.setObjVal! "authValue" (Json.str "")))])
@@ -144,7 +162,14 @@ def checkCredentialChecks : IO (List (String × Bool)) := do
       | .ok j => mentions j.compress "\"name\":\"authValue\"" && mentions j.compress "\"secret\":true"
       | .error _ => false),
     ("check credentials: an edit leaving it out keeps it",
-      editR matches .ok _ && !leaks editR && (kept.getObjValAs? String "authValue").toOption == some secret),
+      editR matches .ok _ && !leaks editR && (keptAfterEdit.getObjValAs? String "authValue").toOption == some secret),
+    ("check credentials: an edit changing the URL without it is refused",
+      (match movedR with | .error e => mentions e.message "must be entered again" | .ok _ => false)
+        && (afterMoved.getObjValAs? String "url").toOption == some s!"{base}/s.json"),
+    ("check credentials: an edit changing the header name without it is refused",
+      renamedR matches .error _),
+    ("check credentials: an edit changing the URL with a new one stores it",
+      movedWithR matches .ok _ && (afterMovedWith.getObjValAs? String "authValue").toOption == some "Bearer n3w"),
     ("check credentials: an edit sending it empty removes it",
       clearR matches .ok _ && (afterClear.getObjVal? "authValue").toOption.isNone
         && names clearR == some #[])]

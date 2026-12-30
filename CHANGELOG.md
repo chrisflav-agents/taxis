@@ -20,8 +20,10 @@ need action".
   `/checks/{id}`, `/checks/{id}/run`, the issue detail's `attachedChecks`, the MCP issue tool) omit
   the values of secret config fields — the `json-endpoint` check's `authValue` — and list the
   secret fields that hold a value in a new `configSecrets` array. `PATCH /checks/{id}` keeps a
-  stored secret the new config leaves out (or sends as `null`); send `""` to remove it. Plugin
-  field specs (`/plugins`) carry `secret: true` on such fields.
+  stored secret the new config leaves out (or sends as `null`) as long as the fields it belongs
+  with are unchanged — for `authValue`, `url` and `authHeader`; an edit changing one of them must
+  send the secret again and is refused otherwise. Send `""` to remove it. Plugin field specs
+  (`/plugins`) carry `secret: true` on such fields and name those fields in `boundTo`.
 - **`file` artifacts must name a key issued by `POST /filestores/{name}/upload-url`.** The key is
   bound to an issue — the one named by the new optional `issue` field of that request, or else the
   first one its uploader attaches it to — and an artifact may only name it on that issue. Download

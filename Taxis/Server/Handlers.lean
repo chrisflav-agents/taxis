@@ -565,7 +565,8 @@ def createCheckH (ctx : AppContext) (issueId : Int64) (req : Req) : ApiM ApiResp
 /-- Edit an attached check's config. As with artifacts the kind is fixed; the check goes back to
     `pending` because its stored result described the config it had before. A secret field the
     edit leaves out keeps its stored value (`Plugins.mergeSecretConfig`): the client was never
-    sent it, so it cannot send it back. -/
+    sent it, so it cannot send it back — unless the edit changes a field the secret is bound to
+    (e.g. the URL it is sent to), which needs the secret again. -/
 def updateCheckH (ctx : AppContext) (id : Int64) (req : Req) : ApiM ApiResponse := do
   ensureAttachedVisible ctx (Db.checkIssue · ⟨id⟩) req.actor s!"check {id}"
   match ← ctx.dbM (Db.getCheck · ⟨id⟩) with
@@ -580,7 +581,9 @@ def updateCheckH (ctx : AppContext) (id : Int64) (req : Req) : ApiM ApiResponse 
     let config ← match ← liftIO (Plugins.checkHandler? chk.kind) with
     | none => fail (.unprocessable s!"unknown check kind '{chk.kind}'")
     | some h =>
-      let config := Plugins.mergeSecretConfig h chk.config incoming
+      let config ← match Plugins.mergeSecretConfig h chk.config incoming with
+        | Except.ok c => pure c
+        | Except.error e => fail (.unprocessable s!"invalid {chk.kind} config: {e}")
       match h.validateConfig config with
       | .error e => fail (.unprocessable s!"invalid {chk.kind} config: {e}")
       | .ok _ => pure config

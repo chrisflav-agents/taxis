@@ -309,6 +309,9 @@ export interface FieldSpec {
   /** A credential: the server never returns its value. Editing leaves it as stored unless a new
    *  value is entered (or it is cleared). */
   secret?: boolean;
+  /** For a secret field: the fields its stored value belongs with. Changing one of them means the
+   *  secret has to be entered again. */
+  boundTo?: string[];
 }
 
 export interface PluginKind {
