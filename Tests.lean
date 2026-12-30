@@ -1595,8 +1595,9 @@ private def oidcEndToEndChecks : IO (List (String × Bool)) := do
     ("/session does not leak the client configuration",
       !mentions sessText "taxis-client" && !mentions sessText "s3cret"),
     ("/session offers no password sign-in", !mentions sessText "centralPassword")]
-  let pwLogin ← (dispatch ctx { method := .post, segments := ["auth", "password-login"],
-    query := fun _ => none, body := "{\"email\":\"a@x.io\",\"password\":\"p\"}" }).run
+  let pwReq : Req := { method := .post, segments := ["auth", "password-login"],
+                       query := fun _ => none, body := "{\"email\":\"a@x.io\",\"password\":\"p\"}" }
+  let pwLogin ← (dispatch ctx pwReq).run
   out := out ++ [("there is no password sign-in route", pwLogin matches .error (.notFound _))]
   pure out
 
