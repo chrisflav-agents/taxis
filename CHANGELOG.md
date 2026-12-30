@@ -36,6 +36,7 @@ need action".
   sign-in whose email matches an existing actor (compared ignoring case) is refused unless
   `auth.github.linkVerifiedEmail = true` (`ISSUES_GITHUB_LINK_VERIFIED_EMAIL`), the same choice
   `linkVerifiedEmail` makes for OpenID Connect providers. Accounts already linked are unaffected.
+  OpenID Connect sign-ins and `adminEmails` now compare addresses ignoring case as well.
 
 - **Everyone signs in again once after upgrading.** Sessions are now stored under the SHA-256
   digest of their token (like API tokens); sessions stored before cannot be converted and are

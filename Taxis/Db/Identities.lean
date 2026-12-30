@@ -87,7 +87,7 @@ deriving Repr, BEq, Inhabited
     3. Past this point the provider's email must be marked verified (`email_verified: true`). A
        provider that releases no address, or an unverified one, cannot create or match an actor
        (every actor has an address); the error says to ask for the `email` scope.
-    4. An actor with the same email exists: linked to it only if the provider is configured to
+    4. An actor with the same email (ignoring case) exists: linked to it only if the provider is configured to
        allow it (`linkVerifiedEmail`). Otherwise refused, since the address belongs to someone who
        has not proved to be this person.
     5. Otherwise a new actor, named by the provider's name for the person. -/
@@ -119,7 +119,7 @@ def signInIdentity (db : Conn) (c : SignInClaims) (linkVerifiedEmail : Bool)
       unless c.emailVerified do
         return .error s!"{c.provider} did not mark the address {email} as verified, so it cannot \
           be used to sign in to taxis"
-      match ← getActorByEmail db email with
+      match ← getActorByEmailIgnoringCase db email with
       | some a =>
         if linkVerifiedEmail then
           linkIdentity db a.id c.provider c.issuer c.subject c.email

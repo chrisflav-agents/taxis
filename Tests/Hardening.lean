@@ -328,6 +328,24 @@ def fileArtifactChecks : IO (List (String × Bool)) := do
           (Json.mkObj [("filename", "x"), ("issue", 4242)]) with
       | .error (.notFound _) => true | _ => false)]
 
+/-! ## Email addresses from sign-ins are matched ignoring case -/
+
+def emailCaseChecks : IO (List (String × Bool)) := do
+  let ctx ← freshContext "email-case"
+  let existing ← ctx.withDb (createActor · { email := "Robin@Example.org", displayName := "Robin" })
+  let claims : SignInClaims := { provider := "op", issuer := "https://op.test", subject := "s-1",
+                                 email := some "robin@EXAMPLE.org", emailVerified := true }
+  let linked ← ctx.withDb (signInIdentity · claims true)
+  let refused ← ctx.withDb (signInIdentity · { claims with subject := "s-2" } false)
+  let config : Config := { adminEmails := ["Admin@Example.org"] }
+  pure [
+    ("email case: an OIDC sign-in links to the actor whose address differs only in case",
+      match linked with | .ok (a, .linked) => a.id == existing.id | _ => false),
+    ("email case: and is refused, not duplicated, when linking is off",
+      refused matches .error _ && (← ctx.withRead listActors).size == 1),
+    ("email case: admin emails match ignoring case",
+      config.isAdminEmail "admin@example.ORG" && !config.isAdminEmail "other@example.org")]
+
 /-! ## GitHub sign-in links by email only when configured to -/
 
 def githubLinkChecks : IO (List (String × Bool)) := do
@@ -596,7 +614,7 @@ def headerChecks : IO (List (String × Bool)) := do
       (OpenApi.docsHtml.splitOn "integrity='sha384-").length == 3)]
 
 def hardeningChecks : IO (List (String × Bool)) := do
-  pure ((← checkRunChecks) ++ (← checkOrderingChecks) ++ (← checkCredentialChecks) ++ (← fileArtifactChecks) ++
+  pure ((← checkRunChecks) ++ (← checkOrderingChecks) ++ (← checkCredentialChecks) ++ (← fileArtifactChecks) ++ (← emailCaseChecks) ++
     (← githubLinkChecks) ++ (← sessionChecks) ++ (← jwksRefreshChecks) ++
     (← sizeLimitChecks) ++ (← urlSegmentChecks) ++ (← headerChecks))
 

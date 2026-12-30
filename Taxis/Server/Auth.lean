@@ -197,7 +197,7 @@ def githubCallbackH (ctx : AppContext) (req : Req) : ApiM ApiResponse := do
     | .error e => pure (Except.error e)
     | .ok a =>
       -- Bootstrap: configured admin emails are granted admin on login.
-      if ctx.config.adminEmails.contains a.email && !a.admin then
+      if ctx.config.isAdminEmail a.email && !a.admin then
         Db.setActorAdmin db a.id true
       pure (Except.ok a))
   let actor ← match actor with
@@ -276,7 +276,7 @@ def devLoginH (ctx : AppContext) (req : Req) : ApiM ApiResponse := do
     let a ← match ← Db.getActorByEmail db input.email with
       | some a => pure a
       | none => Db.createActor db { email := input.email, displayName := input.displayName.getD input.email }
-    if ctx.config.adminEmails.contains a.email && !a.admin then
+    if ctx.config.isAdminEmail a.email && !a.admin then
       Db.setActorAdmin db a.id true
       pure { a with admin := true }
     else pure a)

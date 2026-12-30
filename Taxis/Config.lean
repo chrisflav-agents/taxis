@@ -135,6 +135,11 @@ def Config.secureCookies (c : Config) : Bool :=
 def Config.githubConfigured (c : Config) : Bool :=
   c.githubClientId.isSome && c.githubClientSecret.isSome
 
+/-- Whether `email` is one of the `adminEmails`, ignoring ASCII case: sign-in providers do not
+    keep the case an address was written in, as the configuration does not either. -/
+def Config.isAdminEmail (c : Config) (email : String) : Bool :=
+  c.adminEmails.any (·.toLower == email.toLower)
+
 /-- The configured OpenID Connect provider named `name`. -/
 def Config.oidcProvider? (c : Config) (name : String) : Option OidcProvider :=
   c.oidcProviders.find? (·.name == name)

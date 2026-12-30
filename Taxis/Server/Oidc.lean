@@ -327,8 +327,8 @@ def oidcCallbackH (ctx : AppContext) (req : Req) (name : String) : ApiM ApiRespo
   -- Bootstrap: configured admin emails are granted admin on sign-in — on the provider's word that
   -- the address is the person's, never on an unverified one.
   let actor ← ctx.dbM fun db => do
-    if ctx.config.adminEmails.contains actor.email && !actor.admin &&
-        claims.email == some actor.email && claims.emailVerified then
+    if ctx.config.isAdminEmail actor.email && !actor.admin &&
+        claims.email.map (·.toLower) == some actor.email.toLower && claims.emailVerified then
       Db.setActorAdmin db actor.id true
       pure { actor with admin := true }
     else pure actor
