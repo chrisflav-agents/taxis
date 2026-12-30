@@ -149,7 +149,76 @@ def checkCredentialChecks : IO (List (String × Bool)) := do
       clearR matches .ok _ && (afterClear.getObjVal? "authValue").toOption.isNone
         && names clearR == some #[])]
 
+/-! ## File artifacts name only keys this server issued, on their own issue -/
+
+def fileArtifactChecks : IO (List (String × Bool)) := do
+  let ctx ← freshContext "file-artifacts"
+  let errs ← Plugins.configureFileStores (Json.arr #[Json.mkObj [("name", "hstore"), ("kind", "s3"),
+    ("endpoint", "https://s3.example.com"), ("region", "r"), ("bucket", "b"), ("accessKey", "ak"),
+    ("secretKey", "sk")]])
+  let a ← ctx.withDb (createActor · { email := "a@x.io", displayName := "A" })
+  let b ← ctx.withDb (createActor · { email := "b@x.io", displayName := "B" })
+  let i1 ← ctx.withDb (createIssue · { title := "one" })
+  let i2 ← ctx.withDb (createIssue · { title := "two" })
+  let mint (actor : Actor) (issue : Option IssueId) : IO String := do
+    let body := Json.mkObj ([("filename", Json.str "r.pdf")] ++
+      (issue.map fun i => [("issue", toJson i)]).getD [])
+    match ← call ctx .post ["filestores", "hstore", "upload-url"] (some actor) body with
+    | .ok j => pure ((j.getObjValAs? String "key").toOption.getD "")
+    | .error _ => pure ""
+  let attach (actor : Actor) (issue : IssueId) (key : String) :=
+    call ctx .post ["issues", toString issue.val, "artifacts"] (some actor)
+      (Json.mkObj [("kind", "file"), ("payload", Json.mkObj [("store", "hstore"), ("key", Json.str key)])])
+  let refused (r : Except ApiError Json) := match r with | .error (.unprocessable _) => true | _ => false
+  let linked (r : Except ApiError Json) := match r with
+    | .ok j => match j.getObjVal? "display" with
+      | .ok d => (d.getObjValAs? String "url").toOption.isSome
+      | .error _ => false
+    | .error _ => false
+  let k1 ← mint a (some i1.id)
+  let onOwn ← attach a i1.id k1
+  let onOther ← attach a i2.id k1
+  let k2 ← mint a none
+  let byOther ← attach b i2.id k2
+  let byMinter ← attach a i2.id k2
+  let elsewhere ← attach a i1.id k2
+  let handWritten ← attach a i1.id "uploads/not-issued.pdf"
+  -- Editing a file artifact over to a key that belongs to another issue is refused too.
+  let artId := match onOwn with | .ok j => (j.getObjValAs? Int "id").toOption.getD 0 | .error _ => 0
+  let edit ← call ctx .patch ["artifacts", toString artId] (some a)
+    (Json.mkObj [("payload", Json.mkObj [("store", "hstore"), ("key", Json.str k2)])])
+  let detail ← call ctx .get ["issues", toString i1.id.val] none
+  let detailLinks := match detail with
+    | .ok j => match j.getObjValAs? (Array Json) "attachedArtifacts" with
+      | .ok arts => arts.filterMap fun (art : Json) =>
+          (art.getObjVal? "display" |>.toOption).bind (fun d => (d.getObjValAs? String "url").toOption)
+      | .error _ => #[]
+    | .error _ => #[]
+  -- Files attached before keys were recorded keep their link: the migration records them.
+  let legacyKey := "uploads/legacy.pdf"
+  let _ ← ctx.withDb (createArtifact · i2.id
+    { kind := "file", payload := Json.mkObj [("store", "hstore"), ("key", Json.str legacyKey)] })
+  ctx.withDb migrate
+  let legacy ← ctx.withRead (getFileUpload · "hstore" legacyKey)
+  pure [
+    ("file artifacts: store configured", errs.isEmpty),
+    ("file artifacts: minting records the key", !k1.isEmpty && (← ctx.withRead (getFileUpload · "hstore" k1)).isSome),
+    ("file artifacts: a key minted for an issue attaches there, with a link", linked onOwn),
+    ("file artifacts: and not on another issue", refused onOther),
+    ("file artifacts: a key minted without an issue is not attachable by someone else", refused byOther),
+    ("file artifacts: its minter attaches it, with a link", linked byMinter),
+    ("file artifacts: which binds it to that issue", refused elsewhere),
+    ("file artifacts: a key the server never issued is refused", refused handWritten),
+    ("file artifacts: an edit to another issue's key is refused", refused edit),
+    ("file artifacts: the issue detail signs the link", detailLinks.size == 1),
+    ("file artifacts: files attached before the change are recorded on their issue",
+      legacy.map (·.2) == some (some i2.id)),
+    ("file artifacts: minting for an issue that does not exist is refused",
+      match ← call ctx .post ["filestores", "hstore", "upload-url"] (some a)
+          (Json.mkObj [("filename", "x"), ("issue", 4242)]) with
+      | .error (.notFound _) => true | _ => false)]
+
 def hardeningChecks : IO (List (String × Bool)) := do
-  pure ((← checkRunChecks) ++ (← checkCredentialChecks))
+  pure ((← checkRunChecks) ++ (← checkCredentialChecks) ++ (← fileArtifactChecks))
 
 end Taxis.Tests

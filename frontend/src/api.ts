@@ -248,10 +248,11 @@ export const api = {
   fileStores: () => req<FileStore[]>("/filestores"),
   /** Mint a presigned upload URL in `store`. The server picks the object key; PUT the bytes to
       the returned URL (with the returned headers), then attach a `file` artifact with the key. */
-  uploadTarget: (store: string, filename: string, contentType: string) =>
+  uploadTarget: (store: string, filename: string, contentType: string, issue?: number) =>
     req<UploadTarget>(`/filestores/${encodeURIComponent(store)}/upload-url`, {
       method: "POST",
-      body: JSON.stringify({ filename, contentType }),
+      // The issue the file is for: the key is bound to it, and a `file` artifact may only name it there.
+      body: JSON.stringify(issue != null ? { filename, contentType, issue } : { filename, contentType }),
     }),
 
   listIssues: (filters: IssueFilters = {}) => req<Issue[]>(issuesPath(filters)),

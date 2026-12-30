@@ -33,7 +33,8 @@ function putFile(url: string, headers: Record<string, string>, file: File, onPro
 // Drop zone for the `file` artifact kind: pick a store, upload straight to it through a presigned
 // URL, and hand the resulting object coordinates back so they land in the form fields below —
 // which stay visible and editable, and are what actually gets attached.
-function FileUpload({ onUploaded, onError }: {
+function FileUpload({ issue, onUploaded, onError }: {
+  issue?: number;
   onUploaded: (payload: { store: string; key: string; name: string; mime: string; size: number }) => void;
   onError: (msg: string) => void;
 }) {
@@ -58,7 +59,7 @@ function FileUpload({ onUploaded, onError }: {
     if (!store || progress != null) return;
     const mime = file.type || "application/octet-stream";
     setProgress(0);
-    api.uploadTarget(store, file.name, mime)
+    api.uploadTarget(store, file.name, mime, issue)
       .then((target) =>
         putFile(target.url, target.headers, file, setProgress).then(() => {
           setProgress(null);
@@ -270,6 +271,7 @@ export function AttachModal({
         )}
         {selected?.kind === "file" && !existing && (
           <FileUpload
+            issue={issue}
             onUploaded={(p) => {
               setErr(null);
               setValues((prev) => ({ ...prev, store: p.store, key: p.key, name: p.name, mime: p.mime, size: String(p.size) }));

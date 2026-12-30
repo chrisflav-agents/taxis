@@ -330,10 +330,11 @@ def createIssueH (ctx : AppContext) (req : Req) : ApiM ApiResponse := do
   let creatorId := req.actor.map (·.id)
   created (toJson (← ctx.dbM (Db.createIssue · input creatorId)))
 
-/-- Enrich an artifact with its plugin-defined display (label + optional link). -/
-def toArtifactView (a : Artifact) : IO ArtifactView := do
+/-- Enrich an artifact attached to issue `issueId` with its plugin-defined display (label + optional
+    link). `db` is only read from. -/
+def toArtifactView (db : Db.Conn) (issueId : IssueId) (a : Artifact) : IO ArtifactView := do
   let display ← match ← Plugins.artifactHandler? a.kind with
-    | some h => h.render a.payload
+    | some h => h.renderOn db issueId a.payload
     | none => pure { label := a.payload.compress }
   pure { id := a.id, kind := a.kind, payload := a.payload, display }
 
@@ -353,7 +354,7 @@ private def loadDetail (db : Db.Conn) (id : IssueId) (actor : Option Actor) : IO
     let actorId := actor.map (·.id)
     let assignedActors ← issue.assignees.filterMapM (Db.getActor db ·)
     let issueLabels ← issue.labels.filterMapM (Db.getLabel db ·)
-    let attachedArtifacts ← (← Db.issueArtifacts db id).mapM toArtifactView
+    let attachedArtifacts ← (← Db.issueArtifacts db id).mapM (toArtifactView db id)
     let attachedChecks ← Db.issueChecks db id
     let comments ← Db.issueComments db id
     let events ← Db.issueEvents db id
@@ -437,21 +438,25 @@ def listEventsH (ctx : AppContext) (id : Int64) (actor : Option Actor) : ApiM Ap
 def createArtifactH (ctx : AppContext) (issueId : Int64) (req : Req) : ApiM ApiResponse := do
   ensureIssueVisible ctx ⟨issueId⟩ req.actor
   let input ← parseBody ArtifactInput req.body
-  let label ← match ← liftIO (Plugins.artifactHandler? input.kind) with
+  let (h, label) ← match ← liftIO (Plugins.artifactHandler? input.kind) with
     | none => fail (.unprocessable s!"unknown artifact kind '{input.kind}'")
     | some h => match ← liftIO (h.validate input.payload) with
       | .error e => fail (.unprocessable s!"invalid {input.kind} payload: {e}")
-      | .ok _ => pure (← liftIO (h.render input.payload)).label
+      | .ok _ => pure (h, (← liftIO (h.render input.payload)).label)
   let actorId := req.actor.map (·.id)
   match ← ctx.dbM (fun db => do
       match ← Db.getIssue db ⟨issueId⟩ with
       | none => pure none
       | some _ =>
-        let a ← Db.createArtifact db ⟨issueId⟩ input
-        Db.recordEvent db ⟨issueId⟩ actorId "artifact_added"
-          (Json.mkObj [("kind", input.kind), ("label", label)])
-        pure (some a)) with
-  | some a => created (toJson (← liftIO (toArtifactView a)))
+        match ← h.claim db ⟨issueId⟩ req.actor input.payload with
+        | .error e => pure (some (Except.error e))
+        | .ok () =>
+          let a ← Db.createArtifact db ⟨issueId⟩ input
+          Db.recordEvent db ⟨issueId⟩ actorId "artifact_added"
+            (Json.mkObj [("kind", input.kind), ("label", label)])
+          pure (some (Except.ok a))) with
+  | some (.ok a) => created (toJson (← ctx.readM (toArtifactView · ⟨issueId⟩ a)))
+  | some (.error e) => fail (.unprocessable s!"invalid {input.kind} payload: {e}")
   | none => fail (.notFound s!"issue {issueId} not found")
 
 /-- Edit an attached artifact's payload. The kind stays as it is (see `Db.updateArtifactPayload`),
@@ -468,22 +473,26 @@ def updateArtifactH (ctx : AppContext) (id : Int64) (req : Req) : ApiM ApiRespon
         fail (.unprocessable s!"an artifact's kind cannot be changed (it is '{art.kind}'); remove it and attach a new one")
     | none => pure ()
     let payload := (body.getObjVal? "payload").toOption.getD .null
-    let label ← match ← liftIO (Plugins.artifactHandler? art.kind) with
+    let (h, label) ← match ← liftIO (Plugins.artifactHandler? art.kind) with
       | none => fail (.unprocessable s!"unknown artifact kind '{art.kind}'")
       | some h => match ← liftIO (h.validate payload) with
         | .error e => fail (.unprocessable s!"invalid {art.kind} payload: {e}")
-        | .ok _ => pure (← liftIO (h.render payload)).label
+        | .ok _ => pure (h, (← liftIO (h.render payload)).label)
     let actorId := req.actor.map (·.id)
     match ← ctx.dbM (fun db => do
         match ← Db.artifactIssue db ⟨id⟩ with
         | none => pure none
         | some issueId =>
-          let updated ← Db.updateArtifactPayload db ⟨id⟩ payload
-          if updated then
-            Db.recordEvent db issueId actorId "artifact_updated"
-              (Json.mkObj [("kind", art.kind), ("label", label)])
-          pure (some updated)) with
-    | some true => ok (toJson (← liftIO (toArtifactView { art with payload })))
+          match ← h.claim db issueId req.actor payload with
+          | .error e => pure (some (Except.error e))
+          | .ok () =>
+            let updated ← Db.updateArtifactPayload db ⟨id⟩ payload
+            if updated then
+              Db.recordEvent db issueId actorId "artifact_updated"
+                (Json.mkObj [("kind", art.kind), ("label", label)])
+            pure (some (Except.ok (updated, issueId)))) with
+    | some (.ok (true, issueId)) => ok (toJson (← ctx.readM (toArtifactView · issueId { art with payload })))
+    | some (.error e) => fail (.unprocessable s!"invalid {art.kind} payload: {e}")
     | _ => fail (.notFound s!"artifact {id} not found")
 
 def deleteArtifactH (ctx : AppContext) (id : Int64) (req : Req) : ApiM ApiResponse := do
@@ -944,13 +953,18 @@ def listFileStoresH : ApiM ApiResponse := do
 /-- Mint a presigned upload URL in store `name`. The server chooses the object key — the minting
     actor's id, a random token, and the sanitised filename, under `uploads/` — so an upload can
     never overwrite an existing object and every object in the bucket names who minted its URL,
-    even if no artifact is ever attached. The mint is also logged. The response carries everything
-    the client needs: the URL to `PUT` the bytes to, the headers that must accompany them, and the
-    key to write into the `file` artifact after. -/
-def createUploadUrlH (name : String) (req : Req) : ApiM ApiResponse := do
+    even if no artifact is ever attached. The mint is also logged, and the key recorded
+    (`Db.recordFileUpload`): a `file` artifact may only name a key minted here. An optional
+    `issue` in the body binds the key to that issue straight away; without one it is bound to the
+    first issue its minter attaches it to. The response carries everything the client needs: the
+    URL to `PUT` the bytes to, the headers that must accompany them, and the key to write into the
+    `file` artifact after. -/
+def createUploadUrlH (ctx : AppContext) (name : String) (req : Req) : ApiM ApiResponse := do
   let some store ← liftIO (Plugins.fileStore? name)
     | fail (.notFound s!"no file store named '{name}' is configured")
   let body ← parseJsonBody req.body
+  let issueId : Option IssueId := (body.getObjValAs? Int64 "issue").toOption.map (⟨·⟩)
+  if let some i := issueId then ensureIssueVisible ctx i req.actor
   let filename := (body.getObjValAs? String "filename").toOption.getD ""
   if filename.isEmpty then fail (.badRequest "missing required field 'filename'")
   let contentType := (body.getObjValAs? String "contentType").toOption.getD "application/octet-stream"
@@ -966,6 +980,7 @@ def createUploadUrlH (name : String) (req : Req) : ApiM ApiResponse := do
   match ← liftIO (store.uploadUrl key contentType) with
   | .error e => fail (.server s!"could not mint an upload URL: {e}")
   | .ok (url, headers) =>
+    ctx.dbM (Db.recordFileUpload · store.name key (req.actor.map (·.id)) issueId)
     liftIO <| IO.eprintln s!"[taxis] upload url minted by {actorTag} in store '{store.name}': {key}"
     ok (Json.mkObj [
       ("url", url), ("key", key), ("store", store.name),
@@ -1161,7 +1176,7 @@ def dispatch (ctx : AppContext) (req : Req) : ApiM ApiResponse := do
   | .get, ["openapi.json"] => ok OpenApi.spec
   | .get, ["plugins"] => pluginsH
   | .get, ["filestores"] => listFileStoresH
-  | .post, ["filestores", name, "upload-url"] => createUploadUrlH name req
+  | .post, ["filestores", name, "upload-url"] => createUploadUrlH ctx name req
   | .get, ["graph"] => graphH ctx req.actor
   | .get, ["repo-graph"] => repoGraphH ctx req
   | .post, ["repo-graph", "refresh"] => repoGraphRefreshH

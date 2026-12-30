@@ -60,6 +60,15 @@ structure ArtifactHandler where
       carry it (see `Taxis.Repo.issueRepo?`). A new kind that points at a repository joins in by
       filling this in. -/
   repo? : Json → Option Repo.RepoRef := fun _ => none
+  /-- Checked whenever a payload is attached to, or edited on, issue `issue` by `actor`, before it
+      is written and under the same write lock: refuse it with a message, or record what it lays
+      claim to. Accepts everything by default. -/
+  claim : Db.Conn → IssueId → Option Actor → Json → IO (Except String Unit) :=
+    fun _ _ _ _ => pure (.ok ())
+  /-- How to present an artifact known to be attached to `issue`, with read access to the
+      database — what the API returns. `render` by default; a kind whose link must depend on where
+      the artifact is attached (the `file` kind) overrides this instead. -/
+  renderOn : Db.Conn → IssueId → Json → IO ArtifactDisplay := fun _ _ j => render j
 
 /-- Handler for one check `kind`: validates config and evaluates the check. -/
 structure CheckHandler where

@@ -80,4 +80,42 @@ def deleteArtifact (db : Conn) (id : ArtifactId) : IO Bool := do
   let removed ← (← db query!"DELETE FROM artifacts WHERE id = {id} RETURNING id" as ArtifactId).toArray
   pure !removed.isEmpty
 
+/-! ## File uploads -/
+
+/-- Record that this server issued `key` in file store `store`, for `actorId`, and — when the
+    upload named one — for `issueId`. -/
+def recordFileUpload (db : Conn) (store key : String) (actorId : Option ActorId)
+    (issueId : Option IssueId) : IO Unit := do
+  db exec!"INSERT INTO file_uploads (store, object_key, actor_id, issue_id)
+    VALUES ({store}, {key}, {actorId}, {issueId})"
+
+private structure FileUploadRow where
+  actorId : Option ActorId
+  issueId : Option IssueId
+deriving SQLite.Row, Inhabited
+
+/-- Who a key was issued to and which issue it belongs to; `none` if this server never issued it. -/
+def getFileUpload (db : Conn) (store key : String) : IO (Option (Option ActorId × Option IssueId)) := do
+  let rows ← (← db query!"SELECT actor_id, issue_id FROM file_uploads
+    WHERE store = {store} AND object_key = {key}" as FileUploadRow).toArray
+  pure (rows[0]?.map fun r => (r.actorId, r.issueId))
+
+/-- Let a `file` artifact on `issueId`, written by `actor`, name `key` in `store`: it must be a key
+    this server issued, and belong to that issue — or to no issue yet, in which case it is bound to
+    this one, provided it was issued to `actor` (or `actor` is an administrator). -/
+def claimFileUpload (db : Conn) (store key : String) (issueId : IssueId) (actor : Option Actor) :
+    IO (Except String Unit) := do
+  let refused := .error s!"'{key}' is not a file uploaded to this issue through store '{store}'"
+  match ← getFileUpload db store key with
+  | none => pure refused
+  | some (_, some owner) => pure (if owner == issueId then .ok () else refused)
+  | some (minter, none) =>
+    let mayClaim := match actor with
+      | some a => a.admin || minter == some a.id
+      | none => false
+    if !mayClaim then return refused
+    db exec!"UPDATE file_uploads SET issue_id = {issueId}
+      WHERE store = {store} AND object_key = {key} AND issue_id IS NULL"
+    pure (.ok ())
+
 end Taxis.Db

@@ -1861,7 +1861,8 @@ def main : IO Unit := do
     -- after a store rename); it degrades in the rendered display instead.
     check "file payload tolerates unconfigured store"
       ((← h.validate (Json.mkObj [("store", "nope"), ("key", "k")])) |>.toOption |>.isSome)
-    let unknownStore ← h.render (Json.mkObj [("store", "nope"), ("key", "k")])
+    let fileIssue ← createIssue db { title := "files" }
+    let unknownStore ← h.renderOn db fileIssue.id (Json.mkObj [("store", "nope"), ("key", "k")])
     check "unknown store degrades in display"
       (unknownStore.url.isNone && unknownStore.label == "k — store 'nope' not configured")
     -- Configure a store, at which point the same payload becomes valid and renders to a link.
@@ -1871,7 +1872,14 @@ def main : IO Unit := do
     check "store lookup by name" ((← Plugins.fileStore? "test").isSome)
     check "file payload accepted with configured store"
       ((← h.validate (Json.mkObj [("store", "test"), ("key", "uploads/a.png")])) |>.toOption |>.isSome)
-    let display ← h.render (Json.mkObj [("store", "test"), ("key", "uploads/a.png"), ("name", "a.png"), ("size", (2048 : Nat))])
+    let aPng := Json.mkObj [("store", "test"), ("key", "uploads/a.png"), ("name", "a.png"), ("size", (2048 : Nat))]
+    -- A link is only signed for a key this server issued, on the issue it was issued for.
+    check "file renders no link for a key the server did not issue"
+      ((← h.renderOn db fileIssue.id aPng).url.isNone)
+    recordFileUpload db "test" "uploads/a.png" none (some fileIssue.id)
+    check "file renders no link without its issue" ((← h.render aPng).url.isNone)
+    check "file renders no link on another issue" ((← h.renderOn db parent.id aPng).url.isNone)
+    let display ← h.renderOn db fileIssue.id aPng
     check "file renders name and size" (display.label == "a.png (2.0 KB)")
     check "file renders a signed link under the store prefix"
       (display.url.any fun url =>

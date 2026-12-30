@@ -1,4 +1,5 @@
 import Taxis.Plugins.Registry
+import Taxis.Db.Artifacts
 
 /-!
 # File artifact
@@ -16,8 +17,10 @@ Payload fields:
 * `size` — size in bytes, informational.
 
 The frontend fills all of these in one go by uploading through `POST
-/api/filestores/:name/upload-url`, but they can just as well be written by hand to point at an
-object that is already in the bucket.
+/api/filestores/:name/upload-url`. The key must be one that endpoint issued: it is recorded when it
+is issued (with the issue, if the request named one), an artifact may only name it on that issue —
+or, for a key issued without an issue, on any issue its uploader attaches it to, which binds it
+there — and a download link is only signed for the issue the key belongs to.
 -/
 
 open Lean
@@ -46,18 +49,31 @@ def sanitizeFilename (name : String) : String :=
 
 private def str? (j : Json) (f : String) : Option String := (j.getObjValAs? String f).toOption
 
-private def fileDisplay (j : Json) : IO ArtifactDisplay := do
+/-- The label a file artifact is shown under: its name and, when known, its size. -/
+private def fileLabel (j : Json) : String :=
   let key := (str? j "key").getD "?"
   let name := (str? j "name").getD ((key.splitOn "/").getLastD key)
-  let label := match (j.getObjValAs? Nat "size").toOption with
-    | some n => s!"{name} ({humanSize n})"
-    | none => name
-  match ← (str? j "store").mapM fileStore? with
-  | some (some store) =>
-    match ← store.downloadUrl key with
-    | .ok url => return { label, url := some url }
-    | .error e => return { label := s!"{label} — link unavailable: {e}" }
-  | _ => return { label := s!"{label} — store '{(str? j "store").getD "?"}' not configured" }
+  match (j.getObjValAs? Nat "size").toOption with
+  | some n => s!"{name} ({humanSize n})"
+  | none => name
+
+/-- The file artifact on issue `issueId` as the API shows it: its label and a fresh download link.
+    The link is only signed for a key this server issued and recorded against that same issue
+    (`Db.getFileUpload`); any other payload is shown without one. -/
+private def fileDisplay (db : Db.Conn) (issueId : IssueId) (j : Json) : IO ArtifactDisplay := do
+  let label := fileLabel j
+  let key := (str? j "key").getD ""
+  let storeName := (str? j "store").getD ""
+  match ← fileStore? storeName with
+  | none => return { label := s!"{label} — store '{if storeName.isEmpty then "?" else storeName}' not configured" }
+  | some store =>
+    match ← Db.getFileUpload db storeName key with
+    | some (_, some owner) =>
+      if owner != issueId then return { label := s!"{label} — link unavailable: not uploaded to this issue" }
+      match ← store.downloadUrl key with
+      | .ok url => return { label, url := some url }
+      | .error e => return { label := s!"{label} — link unavailable: {e}" }
+    | _ => return { label := s!"{label} — link unavailable: not uploaded to this issue" }
 
 /-- Artifact: a file in a configured file store, rendered as a fresh presigned download link. -/
 def fileHandler : ArtifactHandler where
@@ -83,7 +99,14 @@ def fileHandler : ArtifactHandler where
       -- store is renamed away; a wrong store name instead degrades visibly in `fileDisplay`
       -- ("store '…' not configured"), on the very view an attach lands on.
       else return .ok ()
-  render := fileDisplay
+  -- The key must be one this server issued, for this issue (`Db.claimFileUpload`).
+  claim db issueId actor j := do
+    match str? j "store", str? j "key" with
+    | some store, some key => Db.claimFileUpload db store key issueId actor
+    | _, _ => pure (.error "missing required field 'store' or 'key'")
+  -- Without the issue there is nothing to check a link against, so `render` signs none.
+  render j := pure { label := fileLabel j }
+  renderOn := fileDisplay
 
 initialize registerArtifactHandler fileHandler
 
