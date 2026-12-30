@@ -60,6 +60,9 @@ structure Limits where
   /-- Use `http` or `https` only, for the request and for every redirect it follows: no `file`,
       `gopher`, `dict` or any other scheme `curl` would otherwise accept in a URL it is given. -/
   webOnly : Bool := false
+  /-- Do not follow redirects: a `3xx` answer is the response. For a request carrying a
+      credential, which must only go to the host it was given for. -/
+  noRedirects : Bool := false
 deriving Repr
 
 /-- Whether `url` is plain `http` to a loopback host: `localhost`, `127.0.0.1` or `[::1]`, with
@@ -107,14 +110,16 @@ def Limits.outbound (url : String) : Limits :=
 def curlConfig (method : String) (url : String) (headers : Array (String × String) := #[])
     (body : Option String := none) (caBundle : Option String := none) (limits : Limits := {}) :
     String :=
-  let lines : Array String := #[
-    "silent", "show-error", "location",
+  let lines : Array String := #["silent", "show-error"]
+  let lines := if limits.noRedirects then lines else lines.push "location"
+  let lines := lines ++ #[
     s!"request = {curlQuote method}",
     s!"write-out = {curlQuote "\n%{http_code}"}"]
   let lines := if limits.httpsOnly then lines.push s!"proto = {curlQuote "=https"}"
     else if limits.webOnly then lines.push s!"proto = {curlQuote "=http,https"}"
     else lines
-  -- Redirects are followed (`location`); where any request is bounded, so are they.
+  -- Redirects are followed (`location`) unless `noRedirects`; where any request is bounded, so
+  -- are they.
   let bounded := limits.httpsOnly || limits.maxTime.isSome || limits.maxFilesize.isSome
   let lines := if limits.webOnly && !limits.httpsOnly then
       lines.push s!"proto-redir = {curlQuote "=http,https"}"

@@ -83,6 +83,15 @@ instance : Std.Http.Server.Handler EchoAuthServer where
     Std.Http.Response.ok.stream fun s =>
       s.send (Std.Http.Chunk.ofByteArray (Json.mkObj [("auth", Json.str auth)]).compress.toUTF8)
 
+/-- A local server answering every request with a redirect to `target`. -/
+structure RedirectServer where
+  target : String
+
+instance : Std.Http.Server.Handler RedirectServer where
+  ResponseBody := Std.Http.Body.Stream
+  onRequest h _ := fun _ => do
+    (Std.Http.Response.withStatus .found |>.header! "Location" h.target).stream fun _ => pure ()
+
 /-- Call `dispatch` as `actor`, answering the response body (or the error's message). -/
 def call (ctx : AppContext) (method : Std.Http.Method) (segments : List String) (actor : Option Actor)
     (body : Json := Json.mkObj []) : IO (Except ApiError Json) := do
@@ -136,6 +145,14 @@ def checkCredentialChecks : IO (List (String × Bool)) := do
     (Json.mkObj [("config", Json.mkObj [("url", Json.str s!"{base}/s.json"), ("path", "auth"),
       ("op", "truthy"), ("authValue", Json.str secret)])])
   let kept ← stored ()
+  -- A request carrying the credential does not follow a redirect; one without it does.
+  let (redirHttp, redirBase) ← serveLocal ({ target := s!"{base}/s.json" } : RedirectServer)
+  let evalVia (cfg : Json) : IO (CheckStatus × Option String) :=
+    ctx.withRead (Plugins.jsonEndpointEvaluate · cfg issue #[])
+  let viaRedirect := Json.mkObj [("url", Json.str s!"{redirBase}/r.json"), ("path", "auth"), ("op", "exists")]
+  let redirWith ← evalVia (viaRedirect.setObjVal! "authValue" (Json.str secret))
+  let redirWithout ← evalVia viaRedirect
+  redirHttp.shutdown.block
   let clearR ← call ctx .patch ["checks", toString checkId] (some a)
     (Json.mkObj [("config", (kept.setObjVal! "authValue" (Json.str "")))])
   let afterClear ← stored ()
@@ -170,6 +187,12 @@ def checkCredentialChecks : IO (List (String × Bool)) := do
       renamedR matches .error _),
     ("check credentials: an edit changing the URL with a new one stores it",
       movedWithR matches .ok _ && (afterMovedWith.getObjValAs? String "authValue").toOption == some "Bearer n3w"),
+    ("check credentials: a request carrying it follows no redirect",
+      redirWith.1 == .error && (redirWith.2.getD "").startsWith "fetch failed: HTTP 302"),
+    ("check credentials: a request without it follows redirects", redirWithout.1 == .passing),
+    ("check credentials: curl is told not to follow redirects only then",
+      !mentions (Http.curlConfig "GET" "https://x.test" (limits := { noRedirects := true })) "location\n"
+        && mentions (Http.curlConfig "GET" "https://x.test") "location\n"),
     ("check credentials: an edit sending it empty removes it",
       clearR matches .ok _ && (afterClear.getObjVal? "authValue").toOption.isNone
         && names clearR == some #[])]

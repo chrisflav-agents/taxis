@@ -23,7 +23,9 @@ need action".
   stored secret the new config leaves out (or sends as `null`) as long as the fields it belongs
   with are unchanged — for `authValue`, `url` and `authHeader`; an edit changing one of them must
   send the secret again and is refused otherwise. Send `""` to remove it. Plugin field specs
-  (`/plugins`) carry `secret: true` on such fields and name those fields in `boundTo`.
+  (`/plugins`) carry `secret: true` on such fields and name those fields in `boundTo`. A
+  `json-endpoint` request that carries a credential no longer follows redirects: the endpoint must
+  answer at the configured URL.
 - **`file` artifacts must name a key issued by `POST /filestores/{name}/upload-url`.** The key is
   bound to an issue — the one named by the new optional `issue` field of that request, or else the
   first one its uploader attaches it to — and an artifact may only name it on that issue. Download
