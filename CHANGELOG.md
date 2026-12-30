@@ -65,6 +65,7 @@ need action".
   check evaluations run at once; further runs wait for one to finish.
 - Expired sessions are removed hourly by a maintenance loop that runs whatever else is configured.
 - OpenID Connect signing keys are read again once they are an hour old, as well as when a token
-  names a key that is not in the cached set.
+  names a key that is not in the cached set. If reading them again fails, the keys read before
+  stay in use.
 - Every response carries `X-Content-Type-Options: nosniff` and `Referrer-Policy: same-origin`.
 - The `/docs` page loads Swagger UI 5.36.0 exactly, with Subresource Integrity hashes.

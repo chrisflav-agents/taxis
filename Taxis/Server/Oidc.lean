@@ -123,14 +123,20 @@ private def fetchKeys (ctx : AppContext) (p : OidcProvider) (d : Oidc.Discovery)
     return .ok keys
 
 /-- Verify an ID token from `p` with the cached keys, fetching them on first use and once they are
-    older than `jwksTtl`, and once more when the token names a key the cache does not hold. -/
+    older than `jwksTtl`, and once more when the token names a key the cache does not hold. When
+    reading them again after `jwksTtl` fails, the keys read before are used meanwhile: a provider
+    that is briefly unreachable does not stop sign-ins with keys it has not retired. -/
 def oidcVerifyIdToken (ctx : AppContext) (p : OidcProvider) (d : Oidc.Discovery)
     (e : Oidc.Expect) (token : String) : IO (Except String Oidc.Claims) := do
   let entry := (← ctx.oidcCache.get).getD p.name {}
   let (keys, fresh) ← if entry.keysAt == 0 || (← nowSeconds) - entry.keysAt ≥ jwksTtl then
       match ← fetchKeys ctx p d with
       | .ok ks => pure (ks, true)
-      | .error err => return .error err
+      | .error err =>
+        if entry.keysAt == 0 then return .error err
+        IO.eprintln s!"[taxis] {err}; using the signing keys read before"
+        -- Counted as fresh: the fetch was just tried, so an unknown key does not try it again.
+        pure (entry.keys, true)
     else pure (entry.keys, false)
   match Oidc.verifyIdToken keys e token with
   | .ok c => return .ok c

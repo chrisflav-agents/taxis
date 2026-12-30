@@ -495,6 +495,45 @@ def jwksRefreshChecks : IO (List (String × Bool)) := do
     ("jwks: again once they are older than jwksTtl", third == 2),
     ("jwks: again for an unknown key once the gap has passed", fourth == 3)]
 
+/-- When reading the keys again fails, the keys read before are used. -/
+def jwksStaleChecks : IO (List (String × Bool)) := do
+  let failing ← IO.mkRef false
+  let fetches ← IO.mkRef 0
+  let http : HttpJson := fun _ url _ _ => do
+    if url == "https://op.test/jwks" then
+      fetches.modify (· + 1)
+      if ← failing.get then return .error "unreachable"
+      return .ok (Json.mkObj [("keys", Json.arr #[])])
+    return .error "not found"
+  let base ← freshContext "jwks-stale"
+  let ctx := { base with http }
+  let p : OidcProvider := { name := "op", label := "OP", issuer := "https://op.test", clientId := "c" }
+  let d : Oidc.Discovery := { issuer := "https://op.test", authorizationEndpoint := "https://op.test/a",
+                              tokenEndpoint := "https://op.test/t", jwksUri := "https://op.test/jwks" }
+  let e : Oidc.Expect := { issuers := #["https://op.test"], clientId := "c", nonce := "n", now := 0 }
+  let b64 (j : Json) := Crypto.base64UrlEncode j.compress.toUTF8
+  let token := s!"{b64 (Json.mkObj [("alg", "RS256"), ("kid", "k1")])}.{b64 (Json.mkObj [])}.c2ln"
+  -- Never read: a failed fetch is the answer.
+  failing.set true
+  let neverRead ← oidcVerifyIdToken ctx p d e token
+  failing.set false
+  let _ ← oidcVerifyIdToken ctx p d e token
+  -- Read once, then stale and unreachable: the old keys are used, and fetched for only once.
+  ctx.oidcCache.modify fun m =>
+    let entry : OidcCacheEntry := (m.get? "op").getD {}
+    m.insert "op" { entry with keysAt := entry.keysAt - jwksTtl }
+  failing.set true
+  let before ← fetches.get
+  let stale ← oidcVerifyIdToken ctx p d e token
+  let after ← fetches.get
+  let unreadable (r : Except String Oidc.Claims) :=
+    match r with | .error m => mentions m "could not read" | .ok _ => false
+  pure [
+    ("jwks: without keys read before, a failed fetch refuses", unreadable neverRead),
+    ("jwks: once stale and unreachable, the keys read before are used",
+      stale matches .error _ && !unreadable stale),
+    ("jwks: and the failed fetch is not repeated for an unknown key", after == before + 1)]
+
 /-! ## Size limits -/
 
 /-- Call `dispatch` with a query string, answering the whole response. -/
@@ -664,7 +703,7 @@ def openApiChecks : List (String × Bool) :=
 
 def hardeningChecks : IO (List (String × Bool)) := do
   pure ((← checkRunChecks) ++ (← checkOrderingChecks) ++ (← checkCredentialChecks) ++ (← fileArtifactChecks) ++ (← emailCaseChecks) ++
-    (← githubLinkChecks) ++ (← sessionChecks) ++ (← jwksRefreshChecks) ++
+    (← githubLinkChecks) ++ (← sessionChecks) ++ (← jwksRefreshChecks) ++ (← jwksStaleChecks) ++
     (← sizeLimitChecks) ++ (← urlSegmentChecks) ++ (← headerChecks) ++ (← clientPagingChecks) ++ openApiChecks)
 
 end Taxis.Tests
