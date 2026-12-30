@@ -33,7 +33,8 @@ need action".
   other way are refused. Existing `file` artifacts are recorded against their issues on upgrade, so
   their links keep working.
 - **GitHub sign-in no longer links to an existing actor by email by default.** A first GitHub
-  sign-in whose email matches an existing actor (compared ignoring case) is refused unless
+  sign-in whose email matches an existing actor (compared ignoring case) is refused — the browser
+  is sent back to the tracker, which shows why next to the sign-in buttons — unless
   `auth.github.linkVerifiedEmail = true` (`ISSUES_GITHUB_LINK_VERIFIED_EMAIL`), the same choice
   `linkVerifiedEmail` makes for OpenID Connect providers. Accounts already linked are unaffected.
   OpenID Connect sign-ins and `adminEmails` now compare addresses ignoring case as well.

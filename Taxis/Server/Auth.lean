@@ -151,6 +151,14 @@ private def primaryVerifiedEmail (emailsJson : Json) : Option String :=
       if isVerified then email.map (·, primary) else none
     (verified.find? (·.2)).map Prod.fst <|> (verified[0]?.map Prod.fst)
 
+/-- Send a browser whose GitHub sign-in was refused back to the tracker with `message`, which the
+    sign-in buttons show (the `signInError` query parameter), instead of answering the callback
+    with a JSON error. Clears the sign-in's state cookie like a successful callback does. -/
+def signInRefused (message : String) (secure : Bool) : ApiResponse :=
+  { status := .found, body := Json.mkObj [],
+    headers := #[("Location", s!"/?signInError={urlEncode message}"),
+                 ("Set-Cookie", githubStateClearCookie secure)] }
+
 /-- Handle GitHub's redirect back: exchange the code, load the profile (falling back to the
     verified-emails list if the primary address isn't public), establish a session. -/
 def githubCallbackH (ctx : AppContext) (req : Req) : ApiM ApiResponse := do
@@ -202,7 +210,9 @@ def githubCallbackH (ctx : AppContext) (req : Req) : ApiM ApiResponse := do
       pure (Except.ok a))
   let actor ← match actor with
     | .ok a => pure a
-    | .error e => fail (.forbidden e)
+    -- The browser is in the middle of a sign-in, so the refusal goes back to the tracker's own
+    -- page, which shows the message next to the sign-in buttons (`signInError`).
+    | .error e => return signInRefused e secure
   let token ← liftIO randomToken
   ctx.dbM (fun db => Db.createSession db token actor.id sessionTtl)
   pure { status := .found, body := Json.mkObj [],

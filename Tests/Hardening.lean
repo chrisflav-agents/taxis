@@ -372,7 +372,11 @@ def githubLinkChecks : IO (List (String × Bool)) := do
     ("github sign-in: a new address gets a new actor",
       match fresh with | .ok a => a.id != existing.id && a.email == "bob@example.org" | .error _ => false),
     ("github sign-in: linking is off unless configured", !({} : Config).githubLinkVerifiedEmail),
-    ("github sign-in: auth.github.linkVerifiedEmail is read", loaded.config.githubLinkVerifiedEmail)]
+    ("github sign-in: auth.github.linkVerifiedEmail is read", loaded.config.githubLinkVerifiedEmail),
+    ("github sign-in: a refusal goes back to the tracker with its message",
+      let r := signInRefused "an account with the address a@b.c already exists" false
+      r.status == .found && r.headers.any fun (k, v) => k == "Location" &&
+        v == "/?signInError=an%20account%20with%20the%20address%20a%40b.c%20already%20exists")]
 
 /-! ## Sessions -/
 
