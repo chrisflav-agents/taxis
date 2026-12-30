@@ -18,7 +18,7 @@ jobs:
   backend:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
       # The server links zlib for API response compression (bindings/gzip.c), so the headers have
@@ -27,17 +27,17 @@ jobs:
       # that says nothing about why.
       - name: Install zlib headers
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends zlib1g-dev
-      - uses: leanprover/lean-action@v1
+      - uses: leanprover/lean-action@841eaf6e2f0625d0822542fb7d8c2ebde453927c # v1.8.0
         with:
           test: true
 
   frontend:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
           cache: npm
@@ -59,7 +59,7 @@ jobs:
   bench:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
       # The server links zlib for API response compression (bindings/gzip.c), so the headers have
@@ -68,7 +68,7 @@ jobs:
       # that says nothing about why.
       - name: Install zlib headers
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends zlib1g-dev
-      - uses: leanprover/lean-action@v1
+      - uses: leanprover/lean-action@841eaf6e2f0625d0822542fb7d8c2ebde453927c # v1.8.0
         with:
           # The library and the two executables the harness drives; not the test executable.
           build-args: "taxis bench-seed"
@@ -76,7 +76,7 @@ jobs:
           lint: false
       - name: Benchmark page loads and enforce budgets
         run: bench/run.py --check --json bench-results.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         # Kept even when the budgets fail — the numbers are what says whether to fix the change or
         # raise the ceiling.
         if: always()

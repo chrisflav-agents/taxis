@@ -21,8 +21,25 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 ENV ELAN_HOME=/root/.elan
 ENV PATH="${ELAN_HOME}/bin:${PATH}"
-RUN curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf \
-      | sh -s -- -y --no-modify-path --default-toolchain none
+# elan comes from a fixed release, checked against the SHA-256 of that release's asset, rather than
+# from whatever the installer script on elan's default branch happens to be. To upgrade, change
+# ELAN_VERSION and replace both checksums with `sha256sum` of the new release's tarballs.
+ARG ELAN_VERSION=v4.5.0
+ARG ELAN_SHA256_X86_64=797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4
+ARG ELAN_SHA256_AARCH64=bcbd317af7c5b6a14c55cbaa601045f4bd2513ec36ae38cc0764bd894e270695
+RUN set -eu; \
+    arch="$(uname -m)"; \
+    case "$arch" in \
+      x86_64) sum="$ELAN_SHA256_X86_64" ;; \
+      aarch64) sum="$ELAN_SHA256_AARCH64" ;; \
+      *) echo "no pinned elan build for $arch" >&2; exit 1 ;; \
+    esac; \
+    curl -sSfL -o /tmp/elan.tar.gz \
+      "https://github.com/leanprover/elan/releases/download/${ELAN_VERSION}/elan-${arch}-unknown-linux-gnu.tar.gz"; \
+    echo "${sum}  /tmp/elan.tar.gz" | sha256sum -c -; \
+    tar -xzf /tmp/elan.tar.gz -C /tmp; \
+    /tmp/elan-init -y --no-modify-path --default-toolchain none; \
+    rm -f /tmp/elan.tar.gz /tmp/elan-init
 WORKDIR /src
 COPY lean-toolchain lakefile.lean lake-manifest.json Taxis.lean Main.lean Tests.lean ./
 COPY Taxis ./Taxis
