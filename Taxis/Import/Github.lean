@@ -29,6 +29,13 @@ private def labelNames (item : Json) : Array String := Id.run do
 
 /-- Fetch and map issues from `owner/repo`. `state` is one of `open`, `closed`, `all`. -/
 def fetchGithubIssues (owner repo state : String) : IO (Except String (Array GithubIssueImport)) := do
+  let parts : Except String (String × String) := do
+    if !["open", "closed", "all"].contains state then
+      throw s!"invalid state '{state}' (expected open, closed or all)"
+    pure (← Http.urlSegment "owner" owner, ← Http.urlSegment "repository" repo)
+  let (owner, repo) ← match parts with
+    | .ok p => pure p
+    | .error e => return .error e
   let url := s!"https://api.github.com/repos/{owner}/{repo}/issues?state={state}&per_page=50"
   match ← Http.requestJson "GET" url (← Plugins.githubHeaders) with
   | .error e => return .error e

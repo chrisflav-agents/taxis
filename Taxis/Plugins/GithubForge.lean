@@ -1,6 +1,7 @@
 import Taxis.Plugins.Registry
 import Taxis.Http.Client
 import Taxis.Config
+import Taxis.Http.UrlPath
 
 /-!
 # GitHub forge
@@ -28,8 +29,13 @@ def githubHeaders : IO (Array (String × String)) := do
     be attached without anyone having to name its branch. A 404 is reported as `ok none`: the
     file simply isn't there, which is how providers detect that a repository isn't theirs. -/
 def githubFetchFile (repo : Repo.RepoRef) (path : String) : IO (Except String (Option String)) := do
-  let ref := repo.ref.getD "HEAD"
-  let url := s!"https://raw.githubusercontent.com/{repo.owner}/{repo.name}/{ref}/{path}"
+  let parts : Except String (String × String × String × String) := do
+    pure (← Http.urlSegment "owner" repo.owner, ← Http.urlSegment "repository" repo.name,
+          ← Http.urlPath "ref" (repo.ref.getD "HEAD"), ← Http.urlPath "path" path)
+  let (owner, name, ref, path') ← match parts with
+    | .ok p => pure p
+    | .error e => return .error e
+  let url := s!"https://raw.githubusercontent.com/{owner}/{name}/{ref}/{path'}"
   -- Raw content, not the JSON API, so the `Accept` header from `githubHeaders` doesn't apply.
   let headers := (← githubHeaders).filter (fun (k, _) => k != "Accept")
   match ← Http.request "GET" url headers with

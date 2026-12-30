@@ -423,9 +423,44 @@ def sizeLimitChecks : IO (List (String × Bool)) := do
       refreshByMember matches .error (.forbidden _)),
     ("limits: an admin may refresh it", refreshByAdmin matches .ok _)]
 
+/-! ## Outgoing URL segments -/
+
+def urlSegmentChecks : IO (List (String × Bool)) := do
+  let ok (e : Except String String) (v : String) := match e with | .ok x => x == v | .error _ => false
+  let refused (e : Except String String) := e matches .error _
+  -- None of these reach the network: each is refused before a request is built.
+  let db ← Db.connect "/tmp/issues-url-segments-test.sqlite"
+  let ci ← Plugins.githubCiEvaluate db .null default
+    #[{ id := ⟨1⟩, kind := "github-branch",
+        payload := Json.mkObj [("owner", ".."), ("repo", "x"), ("branch", "main")] }]
+  let pr ← Plugins.githubPrStatusEvaluate db .null default
+    #[{ id := ⟨1⟩, kind := "github-pr",
+        payload := Json.mkObj [("url", "https://github.com/o/r/pull/1%2F..%2F..%2Fuser")] }]
+  let imp ← Import.fetchGithubIssues "o" "../../user" "open"
+  let impState ← Import.fetchGithubIssues "o" "r" "open&x=1"
+  let gdoc ← Import.fetchGoogleDocText "../../about" "token"
+  let file ← Plugins.githubFetchFile { canonical := "github.com/o/r", host := "github.com", owner := "o", name := "r", url := "https://github.com/o/r" } "../secret"
+  pure [
+    ("url segments: a plain name is kept", ok (Http.urlSegment "owner" "leanprover") "leanprover"),
+    ("url segments: other characters are escaped", ok (Http.urlSegment "owner" "a b?#") "a%20b%3F%23"),
+    ("url segments: '..' is refused", refused (Http.urlSegment "owner" "..")),
+    ("url segments: '/' is refused in a segment", refused (Http.urlSegment "repository" "a/b")),
+    ("url segments: an empty segment is refused", refused (Http.urlSegment "owner" "")),
+    ("url segments: a branch with slashes is one escaped segment",
+      ok (Http.urlRef "branch" "feature/x") "feature%2Fx"),
+    ("url segments: a branch with '..' is refused", refused (Http.urlRef "branch" "a/../b")),
+    ("url segments: a file path keeps its slashes", ok (Http.urlPath "path" "src/a b.lean") "src/a%20b.lean"),
+    ("url segments: a file path with '..' is refused", refused (Http.urlPath "path" "../x")),
+    ("url segments: github-ci refuses a bad owner", ci.1 == .error),
+    ("url segments: github-pr-status refuses a bad number", pr.1 == .error),
+    ("url segments: the GitHub import refuses a bad repository", imp matches .error _),
+    ("url segments: the GitHub import refuses an unknown state", impState matches .error _),
+    ("url segments: the Google Docs import refuses a bad id", gdoc matches .error _),
+    ("url segments: the forge refuses a path with '..'", file matches .error _)]
+
 def hardeningChecks : IO (List (String × Bool)) := do
   pure ((← checkRunChecks) ++ (← checkCredentialChecks) ++ (← fileArtifactChecks) ++
     (← githubLinkChecks) ++ (← sessionChecks) ++ (← jwksRefreshChecks) ++
-    (← sizeLimitChecks))
+    (← sizeLimitChecks) ++ (← urlSegmentChecks))
 
 end Taxis.Tests

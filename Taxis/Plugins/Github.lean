@@ -71,6 +71,12 @@ def githubCiEvaluate (_db : Db.Conn) (_config : Json) (_issue : Issue) (artifact
     let get (f : String) := (p.getObjValAs? String f).toOption
     match get "owner", get "repo", get "branch" with
     | some owner, some repo, some branch =>
+      let parts : Except String (String × String × String) := do
+        pure (← Http.urlSegment "owner" owner, ← Http.urlSegment "repository" repo,
+              ← Http.urlRef "branch" branch)
+      let (owner, repo, branch) ← match parts with
+        | .ok p => pure p
+        | .error e => return (.error, some e)
       let headers ← githubHeaders
       let url := s!"https://api.github.com/repos/{owner}/{repo}/commits/{branch}/status"
       match ← Http.requestJson "GET" url headers with
@@ -116,6 +122,12 @@ def githubPrStatusEvaluate (_db : Db.Conn) (_config : Json) (_issue : Issue) (ar
       match parsePrUrl url with
       | none => return (.error, some s!"could not parse a GitHub PR url from '{url}'")
       | some (owner, repo, number) =>
+        let parts : Except String (String × String × String) := do
+          if !number.all Char.isDigit then throw s!"invalid pull request number: '{number}'"
+          pure (← Http.urlSegment "owner" owner, ← Http.urlSegment "repository" repo, number)
+        let (owner, repo, number) ← match parts with
+          | .ok p => pure p
+          | .error e => return (.error, some e)
         let headers ← githubHeaders
         let apiUrl := s!"https://api.github.com/repos/{owner}/{repo}/pulls/{number}"
         match ← Http.requestJson "GET" apiUrl headers with
