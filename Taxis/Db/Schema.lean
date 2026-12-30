@@ -303,11 +303,13 @@ def migrate (db : Conn) : IO Unit := do
     catch _ => pure ()
   -- v17: file artifacts name only keys this server issued (`file_uploads`). The files attached
   -- before that are recorded against the issue they are attached to, so they keep their links.
-  try db.exec "INSERT OR IGNORE INTO file_uploads (store, object_key, issue_id)
-      SELECT json_extract(payload, '$.store'), json_extract(payload, '$.key'), issue_id
-      FROM artifacts WHERE kind = 'file'
-        AND json_extract(payload, '$.store') IS NOT NULL AND json_extract(payload, '$.key') IS NOT NULL
-      ORDER BY id" catch _ => pure ()
+  -- Once, on the upgrade: afterwards every `file` artifact names a key that is already recorded.
+  if previous.any (·.version < 17) then
+    try db.exec "INSERT OR IGNORE INTO file_uploads (store, object_key, issue_id)
+        SELECT json_extract(payload, '$.store'), json_extract(payload, '$.key'), issue_id
+        FROM artifacts WHERE kind = 'file'
+          AND json_extract(payload, '$.store') IS NOT NULL AND json_extract(payload, '$.key') IS NOT NULL
+        ORDER BY id" catch _ => pure ()
   let rows ← (← db query!"SELECT version FROM schema_version LIMIT 1" as VersionRow).toArray
   if rows.isEmpty then
     db exec!"INSERT INTO schema_version (version) VALUES ({schemaVersion})"

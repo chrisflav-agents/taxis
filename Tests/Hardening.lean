@@ -302,7 +302,12 @@ def fileArtifactChecks : IO (List (String × Bool)) := do
   let legacyKey := "uploads/legacy.pdf"
   let _ ← ctx.withDb (createArtifact · i2.id
     { kind := "file", payload := Json.mkObj [("store", "hstore"), ("key", Json.str legacyKey)] })
+  -- Only on the upgrade to the version that records keys, not on every start.
   ctx.withDb migrate
+  let notOnRestart ← ctx.withRead (getFileUpload · "hstore" legacyKey)
+  ctx.withDb fun db => do
+    db exec!"UPDATE schema_version SET version = 16"
+    migrate db
   let legacy ← ctx.withRead (getFileUpload · "hstore" legacyKey)
   pure [
     ("file artifacts: store configured", errs.isEmpty),
@@ -317,6 +322,7 @@ def fileArtifactChecks : IO (List (String × Bool)) := do
     ("file artifacts: the issue detail signs the link", detailLinks.size == 1),
     ("file artifacts: files attached before the change are recorded on their issue",
       legacy.map (·.2) == some (some i2.id)),
+    ("file artifacts: but only on the upgrade, not on a restart", notOnRestart.isNone),
     ("file artifacts: minting for an issue that does not exist is refused",
       match ← call ctx .post ["filestores", "hstore", "upload-url"] (some a)
           (Json.mkObj [("filename", "x"), ("issue", 4242)]) with
