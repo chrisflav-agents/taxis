@@ -232,12 +232,12 @@ export const api = {
       null actor — which is what the sign-in buttons are drawn from. */
   session: () => req<Session>(paths.session),
   devLogin: (email: string, displayName: string) =>
-    req<{ token: string; actor: Actor }>("/auth/dev-login", {
+    req<{ actor: Actor }>("/auth/dev-login", {
       method: "POST",
       body: JSON.stringify({ email, displayName }),
     }),
   passwordLogin: (email: string, password: string) =>
-    req<{ token: string; actor: Actor }>("/auth/password-login", {
+    req<{ actor: Actor }>("/auth/password-login", {
       method: "POST",
       body: JSON.stringify({ email, password }),
     }),

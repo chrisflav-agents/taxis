@@ -23,7 +23,18 @@ Changes that affect API clients, operators or deployments. Most recent first.
   `auth.github.linkVerifiedEmail = true` (`ISSUES_GITHUB_LINK_VERIFIED_EMAIL`), the same choice
   `linkVerifiedEmail` makes for OpenID Connect providers. Accounts already linked are unaffected.
 
+- **Everyone signs in again once after upgrading.** Sessions are now stored under the SHA-256
+  digest of their token (like API tokens); sessions stored before cannot be converted and are
+  removed by the migration.
+- **On https the session cookie is named `__Host-issues_session`** (it was `issues_session`, which
+  remains the name over plain http). Scripts that send the cookie by name need the new one.
+- **`POST /auth/dev-login` and `POST /auth/password-login` no longer return `token`.** The session
+  is carried by the `HttpOnly` cookie they set; the body is `{actor}`.
+
 ### Fixed
 
 - Checks are evaluated outside the database write lock: a slow check endpoint no longer delays
   other changes. The outcome of a run is dropped if the check's config was edited meanwhile.
+- Expired sessions are removed hourly by a maintenance loop that runs whatever else is configured.
+- OpenID Connect signing keys are read again once they are an hour old, as well as when a token
+  names a key that is not in the cached set.

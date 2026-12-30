@@ -35,8 +35,9 @@ more than a sign-in:
 - the callback is honoured only while the browser still holds a session of the actor the link
   was started for.
 
-**Keys.** The JWKS is cached per provider and fetched again when a token names a key that is not
-in it (a provider rotating its keys), at most once every `jwksRefetchGap` seconds.
+**Keys.** The JWKS is cached per provider for `jwksTtl` seconds, so a key the provider has retired
+stops being accepted, and fetched again sooner when a token names a key that is not in it (a
+provider rotating its keys), at most once every `jwksRefetchGap` seconds.
 -/
 
 open Lean
@@ -48,6 +49,9 @@ def oidcLeeway : Int := 60
 
 /-- How long a discovery document is used before it is read again, in seconds. -/
 def discoveryTtl : Int := 3600
+
+/-- How long a provider's signing keys are used before they are read again, in seconds. -/
+def jwksTtl : Int := 3600
 
 /-- The least time between two JWKS fetches prompted by an unknown key, in seconds. -/
 def jwksRefetchGap : Int := 10
@@ -118,12 +122,12 @@ private def fetchKeys (ctx : AppContext) (p : OidcProvider) (d : Oidc.Discovery)
     updateCache ctx p.name fun c => { c with keys, keysAt := now }
     return .ok keys
 
-/-- Verify an ID token from `p` with the cached keys, fetching them on first use, and once more
-    when the token names a key the cache does not hold. -/
+/-- Verify an ID token from `p` with the cached keys, fetching them on first use and once they are
+    older than `jwksTtl`, and once more when the token names a key the cache does not hold. -/
 def oidcVerifyIdToken (ctx : AppContext) (p : OidcProvider) (d : Oidc.Discovery)
     (e : Oidc.Expect) (token : String) : IO (Except String Oidc.Claims) := do
   let entry := (← ctx.oidcCache.get).getD p.name {}
-  let (keys, fresh) ← if entry.keysAt == 0 then
+  let (keys, fresh) ← if entry.keysAt == 0 || (← nowSeconds) - entry.keysAt ≥ jwksTtl then
       match ← fetchKeys ctx p d with
       | .ok ks => pure (ks, true)
       | .error err => return .error err
@@ -210,7 +214,7 @@ def crossOrigin (ctx : AppContext) (req : Req) : Bool :=
 
 /-- The actor of the request's browser session — the session cookie only, never a bearer token. -/
 def sessionActorOf (ctx : AppContext) (req : Req) : ApiM (Option Actor) := do
-  match req.sessionToken with
+  match req.sessionToken ctx.config.secureCookies with
   | some tok => ctx.readM (Db.sessionActor · tok)
   | none => pure none
 

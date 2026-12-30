@@ -32,8 +32,11 @@ structure Req where
       `Http.clientAddr`); `none` where nothing says, as for a request the test suite makes. -/
   client : Option String := none
 
-/-- Name of the session cookie. -/
-def sessionCookieName : String := "issues_session"
+/-- Name of the session cookie. On https it carries the `__Host-` prefix, which the browser honours
+    only for a `Secure`, `Path=/` cookie set without a `Domain` — so a neighbouring subdomain can
+    neither plant nor overwrite one. -/
+def sessionCookieName (secure : Bool) : String :=
+  if secure then "__Host-issues_session" else "issues_session"
 
 namespace Req
 
@@ -53,9 +56,10 @@ def cookie (req : Req) (name : String) : Option String := do
     | _ => pure ()
   none
 
-/-- The session token carried by the request, if any. -/
-def sessionToken (req : Req) : Option String :=
-  req.cookie sessionCookieName
+/-- The session token carried by the request, if any. `secure` says whether the tracker is served
+    over https, which decides the cookie's name (`sessionCookieName`). -/
+def sessionToken (req : Req) (secure : Bool) : Option String :=
+  req.cookie (sessionCookieName secure)
 
 end Req
 

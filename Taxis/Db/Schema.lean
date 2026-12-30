@@ -252,6 +252,12 @@ deriving SQLite.Row, Inhabited
     additions to databases created by an older schema version. -/
 def migrate (db : Conn) : IO Unit := do
   db.exec schemaSql
+  let previous := (← (← db query!"SELECT version FROM schema_version LIMIT 1" as VersionRow).toArray)[0]?
+  -- v17: sessions are stored under the digest of their token rather than the token itself. The
+  -- ones stored before cannot be converted into a form a browser's cookie would find, so they end:
+  -- everyone signs in once more.
+  if previous.any (·.version < 17) then
+    db.exec "DELETE FROM sessions"
   -- Later versions added columns to existing tables. `CREATE TABLE IF NOT EXISTS` won't add a
   -- column to an existing table, so ensure them here; each `ALTER` errors harmlessly if the
   -- column already exists.

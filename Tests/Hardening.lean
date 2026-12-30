@@ -246,8 +246,125 @@ def githubLinkChecks : IO (List (String × Bool)) := do
     ("github sign-in: linking is off unless configured", !({} : Config).githubLinkVerifiedEmail),
     ("github sign-in: auth.github.linkVerifiedEmail is read", loaded.config.githubLinkVerifiedEmail)]
 
+/-! ## Sessions -/
+
+/-- The ids stored in the session table. -/
+def storedSessionIds (ctx : AppContext) : IO (Array String) :=
+  ctx.withRead fun db => do (← db query!"SELECT id FROM sessions ORDER BY id" as String).toArray
+
+/-- A request carrying `cookie`, resolved the way the server resolves its own. -/
+def resolveWithCookie (ctx : AppContext) (cookie : String) : IO (Option Actor) := do
+  let req : Req := { method := .get, segments := ["me"], query := fun _ => none, body := "",
+                     header := fun h => if h == "cookie" then some cookie else none }
+  pure (← resolveActor ctx req).actor
+
+def sessionChecks : IO (List (String × Bool)) := do
+  let ctx ← freshContext "sessions" { publicBaseUrl := "https://taxis.test", devLogin := true }
+  let a ← ctx.withDb (createActor · { email := "a@x.io", displayName := "A" })
+  let token ← randomToken
+  ctx.withDb (createSession · token a.id sessionTtl)
+  let ids ← storedSessionIds ctx
+  let found ← ctx.withRead (sessionActor · token)
+  -- Expired sessions go when maintenance runs.
+  ctx.withDb (createSession · "expired-token" a.id (-10))
+  let withExpired := (← storedSessionIds ctx).size
+  runMaintenance ctx
+  let afterPrune := (← storedSessionIds ctx).size
+  -- Signing in over https: the cookie carries `__Host-`, and the body no session.
+  let loginReq : Req :=
+    { method := .post, segments := ["auth", "dev-login"], query := fun _ => none,
+      body := (Json.mkObj [("email", "b@x.io")]).compress }
+  let login : Except ApiError ApiResponse ← (dispatch ctx loginReq).run
+  let setCookie := match login with
+    | .ok r => (r.headers.find? (fun (h : String × String) => h.1 == "Set-Cookie")).map Prod.snd
+    | .error _ => none
+  let cookieToken := setCookie.bind fun (c : String) => ((c.splitOn ";").head!.splitOn "=")[1]?
+  let bodyHasToken := match login with
+    | .ok r => (r.body.getObjVal? "token").toOption.isSome
+    | .error _ => true
+  let tok := cookieToken.getD ""
+  let byHostCookie ← resolveWithCookie ctx s!"__Host-issues_session={tok}"
+  let byPlainCookie ← resolveWithCookie ctx s!"issues_session={tok}"
+  let logoutReq : Req :=
+    { method := .post, segments := ["auth", "logout"], query := fun _ => none, body := "",
+      header := fun h => if h == "cookie" then some s!"__Host-issues_session={tok}" else none }
+  let logout : Except ApiError ApiResponse ← (dispatch ctx logoutReq).run
+  let cleared := match logout with
+    | .ok r => (r.headers.find? (fun (h : String × String) => h.1 == "Set-Cookie")).map Prod.snd
+    | .error _ => none
+  let afterLogout ← resolveWithCookie ctx s!"__Host-issues_session={tok}"
+  -- Plain http keeps the unprefixed name, which is all a browser accepts without `Secure`.
+  let plain ← freshContext "sessions-http"
+  let p ← plain.withDb (createActor · { email := "p@x.io", displayName := "P" })
+  let ptok ← randomToken
+  plain.withDb (createSession · ptok p.id sessionTtl)
+  let plainResolved ← resolveWithCookie plain s!"issues_session={ptok}"
+  -- Sessions stored before they were hashed end on upgrade.
+  plain.withDb fun db => do
+    db exec!"INSERT INTO sessions (id, actor_id, expires_at) VALUES ('plaintext', {p.id}, unixepoch() + 100)"
+    db exec!"UPDATE schema_version SET version = 16"
+    migrate db
+  let afterUpgrade ← storedSessionIds plain
+  pure [
+    ("sessions: only the token's digest is stored",
+      ids == #[Crypto.sha256Hex token] && !ids.contains token),
+    ("sessions: the token finds its actor", found.map (·.id) == some a.id),
+    ("sessions: maintenance removes expired sessions", withExpired == 2 && afterPrune == 1),
+    ("sessions: on https the cookie is __Host- prefixed and Secure",
+      setCookie.any fun (c : String) => c.startsWith "__Host-issues_session=" && (c.splitOn "; ").contains "Secure"
+        && (c.splitOn "; ").contains "Path=/" && (c.splitOn "; ").contains "HttpOnly"),
+    ("sessions: the sign-in body carries no session token", login matches .ok _ && !bodyHasToken),
+    ("sessions: the __Host- cookie signs the request in", byHostCookie.any (·.email == "b@x.io")),
+    ("sessions: an unprefixed cookie does not, on https", byPlainCookie.isNone),
+    ("sessions: logout clears the same cookie",
+      cleared.any fun (c : String) => c.startsWith "__Host-issues_session=;" && (c.splitOn "; ").contains "Secure"
+        && (c.splitOn "; ").contains "Max-Age=0"),
+    ("sessions: logout ends the session", afterLogout.isNone),
+    ("sessions: on http the cookie keeps its plain name", plainResolved.map (·.id) == some p.id),
+    ("sessions: sessions stored in plain text end on upgrade", afterUpgrade.isEmpty)]
+
+/-! ## Signing keys are read again on a schedule -/
+
+def jwksRefreshChecks : IO (List (String × Bool)) := do
+  let fetches ← IO.mkRef 0
+  let http : HttpJson := fun _ url _ _ => do
+    if url == "https://op.test/jwks" then
+      fetches.modify (· + 1)
+      return .ok (Json.mkObj [("keys", Json.arr #[])])
+    return .error "not found"
+  let base ← freshContext "jwks-refresh"
+  let ctx := { base with http }
+  let p : OidcProvider := { name := "op", label := "OP", issuer := "https://op.test", clientId := "c" }
+  let d : Oidc.Discovery := { issuer := "https://op.test", authorizationEndpoint := "https://op.test/a",
+                              tokenEndpoint := "https://op.test/t", jwksUri := "https://op.test/jwks" }
+  let e : Oidc.Expect := { issuers := #["https://op.test"], clientId := "c", nonce := "n", now := 0 }
+  let b64 (j : Json) := Crypto.base64UrlEncode j.compress.toUTF8
+  -- A well-formed token naming a key the (empty) key set does not hold.
+  let token := s!"{b64 (Json.mkObj [("alg", "RS256"), ("kid", "k1")])}.{b64 (Json.mkObj [])}.c2ln"
+  let _ ← oidcVerifyIdToken ctx p d e token
+  let first ← fetches.get
+  -- Within the refetch gap, an unknown key does not prompt another fetch.
+  let _ ← oidcVerifyIdToken ctx p d e token
+  let second ← fetches.get
+  -- Keys older than `jwksTtl` are read again before they are used.
+  let age (seconds : Int) : IO Unit := ctx.oidcCache.modify fun m =>
+    let entry : OidcCacheEntry := (m.get? "op").getD {}
+    m.insert "op" { entry with keysAt := entry.keysAt - seconds }
+  age jwksTtl
+  let _ ← oidcVerifyIdToken ctx p d e token
+  let third ← fetches.get
+  -- And an unknown key prompts a fetch once the gap has passed.
+  age jwksRefetchGap
+  let _ ← oidcVerifyIdToken ctx p d e token
+  let fourth ← fetches.get
+  pure [
+    ("jwks: keys are fetched on first use", first == 1),
+    ("jwks: not again straight away", second == 1),
+    ("jwks: again once they are older than jwksTtl", third == 2),
+    ("jwks: again for an unknown key once the gap has passed", fourth == 3)]
+
 def hardeningChecks : IO (List (String × Bool)) := do
   pure ((← checkRunChecks) ++ (← checkCredentialChecks) ++ (← fileArtifactChecks) ++
-    (← githubLinkChecks))
+    (← githubLinkChecks) ++ (← sessionChecks) ++ (← jwksRefreshChecks))
 
 end Taxis.Tests

@@ -122,6 +122,11 @@ structure Config where
   verbose : Bool := false
 deriving Inhabited
 
+/-- Whether the tracker is served over https, which is what decides whether its cookies are
+    `Secure` and carry the `__Host-` prefix. -/
+def Config.secureCookies (c : Config) : Bool :=
+  c.publicBaseUrl.startsWith "https"
+
 /-- Whether GitHub sign-in is actually usable.
 
     A client id without its secret is a sign-in method only in the sense that there is a button:

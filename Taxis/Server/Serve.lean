@@ -250,8 +250,23 @@ partial def sweeperLoop (ctx : AppContext) : Async Unit := do
   IO.eprintln s!"[issues] check sweep evaluated {n} check(s)"
   sweeperLoop ctx
 
-/-- Start the HTTP server bound to the configured port on localhost, plus the check sweeper
-    if `checkIntervalSeconds > 0`. -/
+/-- How often expired sessions are removed, in seconds. -/
+def maintenanceIntervalSeconds : Nat := 3600
+
+/-- Housekeeping that runs whatever else is configured: remove the sessions that have expired, so
+    the table holds the live ones rather than every sign-in there ever was. -/
+def runMaintenance (ctx : AppContext) : IO Unit := do
+  try ctx.withDb Db.pruneSessions
+  catch e => IO.eprintln s!"[issues] removing expired sessions failed: {e}"
+
+/-- Background loop running `runMaintenance` at start and then every `maintenanceIntervalSeconds`. -/
+partial def maintenanceLoop (ctx : AppContext) : Async Unit := do
+  (runMaintenance ctx : IO Unit)
+  Std.Async.sleep ⟨Int.ofNat (maintenanceIntervalSeconds * 1000)⟩
+  maintenanceLoop ctx
+
+/-- Start the HTTP server bound to the configured port on localhost, plus the session maintenance
+    loop, and the check sweeper if `checkIntervalSeconds > 0`. -/
 def serve (ctx : AppContext) : Async Server := do
   let ipv4 := IPv4Addr.ofString ctx.config.host |>.getD (IPv4Addr.ofParts 127 0 0 1)
   let addr : SocketAddress := .v4 { addr := ipv4, port := ctx.config.port }
@@ -262,6 +277,7 @@ def serve (ctx : AppContext) : Async Server := do
   -- and trip `tooManyHeaders`.
   let httpConfig : Std.Http.Config := { maxHeaders := 256, maxHeaderBytes := 256 * 1024 }
   let server ← Std.Http.Server.serve addr (AppHandler.mk ctx) httpConfig
+  background (maintenanceLoop ctx)
   if ctx.config.checkIntervalSeconds > 0 then
     background (sweeperLoop ctx)
   return server

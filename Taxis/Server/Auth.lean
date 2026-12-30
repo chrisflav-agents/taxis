@@ -54,12 +54,14 @@ def urlEncode (s : String) : String := Id.run do
 
 /-- Build the `Set-Cookie` value establishing a session. -/
 def sessionCookie (token : String) (secure : Bool) : String :=
-  let base := s!"{sessionCookieName}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={sessionTtl}"
+  let base := s!"{sessionCookieName secure}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={sessionTtl}"
   if secure then base ++ "; Secure" else base
 
-/-- Build the `Set-Cookie` value clearing the session. -/
-def clearCookie : String :=
-  s!"{sessionCookieName}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
+/-- Build the `Set-Cookie` value clearing the session, with the name and attributes it was set
+    with (a `__Host-` cookie is only replaced by one that is `Secure` too). -/
+def clearCookie (secure : Bool) : String :=
+  let base := s!"{sessionCookieName secure}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
+  if secure then base ++ "; Secure" else base
 
 /-! ## GitHub OAuth -/
 
@@ -249,10 +251,12 @@ def sessionH (ctx : AppContext) (req : Req) : ApiM ApiResponse := do
 
 /-- Destroy the current session. -/
 def logoutH (ctx : AppContext) (req : Req) : ApiM ApiResponse := do
-  match req.sessionToken with
+  let secure := ctx.config.secureCookies
+  match req.sessionToken secure with
   | some tok => ctx.dbM (Db.deleteSession · tok)
   | none => pure ()
-  pure { status := .ok, body := Json.mkObj [("ok", true)], headers := #[("Set-Cookie", clearCookie)] }
+  pure { status := .ok, body := Json.mkObj [("ok", true)],
+         headers := #[("Set-Cookie", clearCookie secure)] }
 
 /-- Body of a development login request. -/
 private structure DevLogin where
@@ -280,7 +284,9 @@ def devLoginH (ctx : AppContext) (req : Req) : ApiM ApiResponse := do
   let token ← liftIO randomToken
   ctx.dbM (fun db => Db.createSession db token actor.id sessionTtl)
   let secure := ctx.config.publicBaseUrl.startsWith "https"
-  pure { status := .ok, body := Json.mkObj [("token", token), ("actor", toJson actor)],
+  -- The session travels in the cookie only: an `HttpOnly` cookie is out of reach of the page's
+  -- scripts, and a copy in the body would not be.
+  pure { status := .ok, body := Json.mkObj [("actor", toJson actor)],
          headers := #[("Set-Cookie", sessionCookie token secure)] }
 
 /-- Body of a password login request. -/
@@ -311,12 +317,14 @@ def passwordLoginH (ctx : AppContext) (req : Req) : ApiM ApiResponse := do
   let token ← liftIO randomToken
   ctx.dbM (fun db => Db.createSession db token actor.id sessionTtl)
   let secure := ctx.config.publicBaseUrl.startsWith "https"
-  pure { status := .ok, body := Json.mkObj [("token", token), ("actor", toJson actor)],
+  -- The session travels in the cookie only: an `HttpOnly` cookie is out of reach of the page's
+  -- scripts, and a copy in the body would not be.
+  pure { status := .ok, body := Json.mkObj [("actor", toJson actor)],
          headers := #[("Set-Cookie", sessionCookie token secure)] }
 
 /-- Resolve the actor from a session cookie. -/
 private def resolveBySession (ctx : AppContext) (req : Req) : IO Req := do
-  match req.sessionToken with
+  match req.sessionToken ctx.config.secureCookies with
   | none => pure req
   -- On a reader: this runs before *every* request a browser makes, so putting it on the write
   -- connection meant the whole server took that lock several times per page load merely to find

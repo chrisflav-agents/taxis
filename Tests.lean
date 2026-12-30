@@ -1284,7 +1284,7 @@ private def crossOriginChecks : IO (List (String × Bool)) := do
     let req : Req := { method, segments, query := fun _ => none, body,
                        header := fun h => hdrs.lookup h }
     (dispatch ctx (← resolveActor ctx req)).run
-  let cookie := ("cookie", s!"issues_session={session}")
+  let cookie := ("cookie", s!"__Host-issues_session={session}")
   let create (hdrs : List (String × String)) :=
     send .post ["issues"] hdrs (Json.mkObj [("title", "t")]).compress
   let isOk (r : Except ApiError ApiResponse) := match r with | .ok _ => true | .error _ => false
@@ -1474,7 +1474,7 @@ private def oidcEndToEndChecks : IO (List (String × Bool)) := do
   ctx.withDb (Db.createSession · ghSession gh.id sessionTtl)
   let ghPat := "issues_pat_ghsecret"
   let _ ← ctx.withDb (createToken · gh.id "cli" (Crypto.sha256Hex ghPat) "issues_pat_g")
-  let ghCookie := s!"issues_session={ghSession}"
+  let ghCookie := s!"__Host-issues_session={ghSession}"
   let sameSite := ("sec-fetch-site", "same-origin")
   -- As the server sees it: the actor resolved from the request's credentials first.
   let run (method : Std.Http.Method) (segments : List String) (hdrs : List (String × String))
@@ -1491,7 +1491,7 @@ private def oidcEndToEndChecks : IO (List (String × Bool)) := do
       | .error _ => []
     pure (r, params, cookieValue (respHeader r "Set-Cookie"))
   let withSession (session : String) (b : Option String) :=
-    b.map (s!"issues_session={session}; __Host-taxis_oidc={·}")
+    b.map (s!"__Host-issues_session={session}; __Host-taxis_oidc={·}")
   let (linkStart, params6, b6) ← startLink [("cookie", ghCookie), sameSite]
   fake.approve params6 "code-6" (claimsFor (nonceOf params6) "gh-pyle-sub" "someone@op.test")
   let linked ← callback params6 "code-6" (withSession ghSession b6)
@@ -1540,12 +1540,12 @@ private def oidcEndToEndChecks : IO (List (String × Bool)) := do
     ("and links nothing", (← ctx.withDb (getIdentity · issuer "gh-second-sub")).isNone)]
   -- An actor sees their own identities, and may unlink them; no one else may.
   let mine (session : String) := do
-    match ← run .get ["me", "identities"] [("cookie", s!"issues_session={session}")] with
+    match ← run .get ["me", "identities"] [("cookie", s!"__Host-issues_session={session}")] with
     | .ok r => pure r.body.compress
     | .error _ => pure ""
   let ghIds ← mine ghSession
   let unlink (session : String) := run .delete ["me", "identities"]
-    [("cookie", s!"issues_session={session}")] [("issuer", issuer), ("subject", "gh-pyle-sub")]
+    [("cookie", s!"__Host-issues_session={session}")] [("issuer", issuer), ("subject", "gh-pyle-sub")]
   let byOther ← unlink bossSession
   let byOwner ← unlink ghSession
   out := out ++ [
