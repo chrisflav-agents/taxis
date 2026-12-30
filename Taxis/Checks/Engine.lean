@@ -19,6 +19,13 @@ open Lean
 
 namespace Taxis.Checks
 
+/-- The number the next `prepare` gives its run. Runs are numbered in the order they start. -/
+initialize runCounterRef : IO.Ref Nat ← IO.mkRef 0
+
+/-- For each check, the number of the run whose outcome it last recorded: an outcome from a run
+    that started before it is older and is not written over it. -/
+initialize recordedRunRef : IO.Ref (Std.HashMap Int64 Nat) ← IO.mkRef {}
+
 /-- Everything evaluating one check needs, read out of the database by `prepare`. -/
 structure Pending where
   check : Check
@@ -26,6 +33,8 @@ structure Pending where
   artifacts : Array Artifact
   /-- `none` if no handler is registered for the check's kind, which evaluates to an error. -/
   handler : Option Plugins.CheckHandler
+  /-- When the run started, relative to the other runs in this process (see `record`). -/
+  run : Nat := 0
 
 /-- Read what evaluating check `id` needs. `.error c` when there is nothing to evaluate: `none` if
     the check does not exist, `some check` (unchanged) if its issue does not. -/
@@ -41,7 +50,8 @@ def prepare (db : Db.Conn) (id : CheckId) : IO (Except (Option Check) Pending) :
       | some issue =>
         let artifacts ← Db.issueArtifacts db issueId
         let handler ← Plugins.checkHandler? check.kind
-        pure (.ok { check, issue, artifacts, handler })
+        let run ← runCounterRef.modifyGet fun n => (n + 1, n + 1)
+        pure (.ok { check, issue, artifacts, handler, run })
 
 /-- Run the handler. `db` is only read from, by the handlers that look up other issues or
     comments; the outcome is not written here. -/
@@ -54,14 +64,19 @@ def evaluate (db : Db.Conn) (p : Pending) : IO (CheckStatus × Option String) :=
 
 /-- Write the outcome of evaluating `p` and return the check as it now stands (`none` if it was
     deleted meanwhile). The outcome is dropped if the check's config changed since `prepare` read
-    it: it describes the old config, and the edit has already put the check back to `pending`. -/
+    it: it describes the old config, and the edit has already put the check back to `pending`. It
+    is dropped too if a run that started later has already recorded its outcome, so two runs of
+    one check that overlap leave the newer result, whichever finishes first. Callers serialise
+    `record` (the server runs it under the write mutex). -/
 def record (db : Db.Conn) (p : Pending) (outcome : CheckStatus × Option String) :
     IO (Option Check) := do
   match ← Db.getCheck db p.check.id with
   | none => pure none
   | some current =>
     if current.config != p.check.config then return some current
+    if ((← recordedRunRef.get).get? p.check.id.val).any (· > p.run) then return some current
     Db.recordCheckResult db p.check.id outcome.1 outcome.2
+    recordedRunRef.modify (·.insert p.check.id.val p.run)
     Db.getCheck db p.check.id
 
 /-- Run a single check by id on one connection, persist and return the updated check. `none` if it

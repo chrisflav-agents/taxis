@@ -69,6 +69,62 @@ def checkRunChecks : IO (List (String × Bool)) := do
     ("checks: the sweep evaluates and writes", swept == 1 && afterSweep.map (·.status) == some .passing),
     ("checks: running a missing check finds nothing", (← runCheck ctx ⟨9999⟩).isNone)]
 
+/-- A local server whose first answer is `{"ok": false}` after `firstDelayMs`, and every later one
+    `{"ok": true}` after `delayMs`. Counts the requests it is answering at the same time. -/
+structure SequencedServer where
+  firstDelayMs : Nat
+  delayMs : Nat
+  served : IO.Ref Nat
+  inFlight : IO.Ref Nat
+  maxInFlight : IO.Ref Nat
+
+instance : Std.Http.Server.Handler SequencedServer where
+  ResponseBody := Std.Http.Body.Stream
+  onRequest h _ := fun _ => do
+    let n ← h.served.modifyGet fun n => (n, n + 1)
+    let now ← h.inFlight.modifyGet fun k => (k + 1, k + 1)
+    h.maxInFlight.modify (max · now)
+    Std.Async.sleep ⟨Int.ofNat (if n == 0 then h.firstDelayMs else h.delayMs)⟩
+    h.inFlight.modify (· - 1)
+    let body := if n == 0 then "{\"ok\":false}" else "{\"ok\":true}"
+    Std.Http.Response.ok.stream fun s => s.send (Std.Http.Chunk.ofByteArray body.toUTF8)
+
+def checkOrderingChecks : IO (List (String × Bool)) := do
+  let ctx ← freshContext "check-ordering"
+  let mk (firstDelayMs delayMs : Nat) : IO SequencedServer :=
+    return { firstDelayMs, delayMs, served := ← IO.mkRef 0, inFlight := ← IO.mkRef 0,
+             maxInFlight := ← IO.mkRef 0 }
+  -- Two overlapping runs of one check: the first to start answers last, with an older result.
+  let (http, base) ← serveLocal (← mk 1500 0)
+  let issue ← ctx.withDb (createIssue · { title := "overlapping runs" })
+  let config := Json.mkObj [("url", Json.str s!"{base}/s.json"), ("path", "ok"), ("op", "truthy")]
+  let chk ← ctx.withDb (createCheck · issue.id { kind := "json-endpoint", config })
+  let older ← IO.asTask (runCheck ctx chk.id)
+  IO.sleep 300
+  let newer ← runCheck ctx chk.id
+  let _ ← IO.ofExcept older.get
+  let after ← ctx.withRead (getCheck · chk.id)
+  http.shutdown.block
+  -- Many runs at once open no more than `maxConcurrentCheckRuns` requests at a time.
+  let slow ← mk 600 600
+  let (http, base) ← serveLocal slow
+  let config := Json.mkObj [("url", Json.str s!"{base}/s.json"), ("path", "ok"), ("op", "exists")]
+  let mut ids := #[]
+  for _ in [0:maxConcurrentCheckRuns + 4] do
+    ids := ids.push (← ctx.withDb (createCheck · issue.id { kind := "json-endpoint", config })).id
+  -- On threads of their own, so the runs waiting for a slot leave the local server's workers free.
+  let runs ← ids.mapM fun id => IO.asTask (runCheck ctx id) .dedicated
+  for t in runs do let _ ← IO.ofExcept t.get
+  let peak ← slow.maxInFlight.get
+  let served ← slow.served.get
+  http.shutdown.block
+  pure [
+    ("check results: the newer run's outcome is written", newer.map (·.status) == some .passing),
+    ("check results: an older run finishing later does not overwrite it",
+      after.map (·.status) == some .passing),
+    ("check results: concurrent runs are capped",
+      (served == maxConcurrentCheckRuns + 4 && peak ≤ maxConcurrentCheckRuns && peak > 1))]
+
 /-! ## Check credentials are not returned -/
 
 /-- A local server answering with the `Authorization` header it was sent, as `{"auth": …}`. -/
@@ -534,7 +590,7 @@ def headerChecks : IO (List (String × Bool)) := do
       (OpenApi.docsHtml.splitOn "integrity='sha384-").length == 3)]
 
 def hardeningChecks : IO (List (String × Bool)) := do
-  pure ((← checkRunChecks) ++ (← checkCredentialChecks) ++ (← fileArtifactChecks) ++
+  pure ((← checkRunChecks) ++ (← checkOrderingChecks) ++ (← checkCredentialChecks) ++ (← fileArtifactChecks) ++
     (← githubLinkChecks) ++ (← sessionChecks) ++ (← jwksRefreshChecks) ++
     (← sizeLimitChecks) ++ (← urlSegmentChecks) ++ (← headerChecks))
 

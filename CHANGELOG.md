@@ -57,7 +57,9 @@ need action".
 ### Fixed
 
 - Checks are evaluated outside the database write lock: a slow check endpoint no longer delays
-  other changes. The outcome of a run is dropped if the check's config was edited meanwhile.
+  other changes. The outcome of a run is dropped if the check's config was edited meanwhile, or
+  if a run of the same check that started later has already written its outcome. At most eight
+  check evaluations run at once; further runs wait for one to finish.
 - Expired sessions are removed hourly by a maintenance loop that runs whatever else is configured.
 - OpenID Connect signing keys are read again once they are an hour old, as well as when a token
   names a key that is not in the cached set.

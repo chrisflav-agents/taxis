@@ -10,9 +10,18 @@ the write mutex for all of it, so that every other change anyone makes waits on 
 Here the run is split into its three steps instead: the inputs are read on a read connection, the
 handler runs on a read-only connection opened for the purpose (so it waits on no other request and
 no other request waits on it), and only writing the outcome takes the write connection.
+
+At most `maxConcurrentCheckRuns` evaluations run at once; a run beyond that waits for a slot, so a
+burst of run requests cannot open an unbounded number of outgoing requests.
 -/
 
 namespace Taxis.Server
+
+/-- Run `act` once one of the `maxConcurrentCheckRuns` evaluation slots is free. -/
+def withCheckRunSlot (ctx : AppContext) (act : IO α) : IO α := do
+  let slot ← ctx.checkRunSlots.acquire
+  let _ ← IO.wait slot.result?
+  try act finally ctx.checkRunSlots.release
 
 /-- Run `act` on a read-only connection of its own, outside every mutex the context holds. For
     evaluating checks, whose handlers may block on the network: nothing else is queued behind it. -/
@@ -23,7 +32,7 @@ def withEvaluationConn (ctx : AppContext) (act : Db.Conn → IO α) : IO α := d
 /-- Evaluate one prepared check on `evalDb` and write its outcome under the write mutex. -/
 private def evaluateAndRecord (ctx : AppContext) (evalDb : Db.Conn) (p : Checks.Pending) :
     IO (Option Check) := do
-  let outcome ← Checks.evaluate evalDb p
+  let outcome ← withCheckRunSlot ctx (Checks.evaluate evalDb p)
   ctx.withDb (Checks.record · p outcome)
 
 /-- Run check `id` now, holding the write mutex only to write its outcome. `none` if the check does
