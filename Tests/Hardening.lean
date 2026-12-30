@@ -613,9 +613,34 @@ def headerChecks : IO (List (String × Bool)) := do
     ("headers: both swagger-ui files carry an integrity hash",
       (OpenApi.docsHtml.splitOn "integrity='sha384-").length == 3)]
 
+/-! ## The command-line client pages through the issue list -/
+
+def clientPagingChecks : IO (List (String × Bool)) := do
+  let ctx ← freshContext "client-paging"
+  let total := Client.issuePageSize + 205
+  ctx.withDb fun db => withTransaction db do
+    for i in [0:total] do
+      db exec!"INSERT INTO issues (title) VALUES ({s!"issue {i}"})"
+  let (http, base) ← serveLocal (AppHandler.mk ctx)
+  let cfg : Client.Config := { url := base }
+  let all ← Client.listIssues cfg
+  let capped ← Client.listIssues cfg (limit := some (Client.issuePageSize + 100))
+  let tail ← Client.listIssues cfg (limit := some 10) (offset := some (total - 3))
+  let page ← Http.request "GET" s!"{base}/api/issues?limit=5" (readHeaders := #["X-Next-Offset"])
+  http.shutdown.block
+  let ids (r : Except String (Array Issue)) := (r.toOption.getD #[]).map (·.id)
+  pure [
+    ("client paging: a full page names the next offset",
+      match page with | .ok r => r.header? "x-next-offset" == some "5" | .error _ => false),
+    ("client paging: every issue is read, past one page", (ids all).size == total
+      && ((ids all).toList.eraseDups).length == total),
+    ("client paging: a limit above the page size is met in full",
+      (ids capped).size == Client.issuePageSize + 100),
+    ("client paging: offset and limit near the end", (ids tail).size == 3)]
+
 def hardeningChecks : IO (List (String × Bool)) := do
   pure ((← checkRunChecks) ++ (← checkOrderingChecks) ++ (← checkCredentialChecks) ++ (← fileArtifactChecks) ++ (← emailCaseChecks) ++
     (← githubLinkChecks) ++ (← sessionChecks) ++ (← jwksRefreshChecks) ++
-    (← sizeLimitChecks) ++ (← urlSegmentChecks) ++ (← headerChecks))
+    (← sizeLimitChecks) ++ (← urlSegmentChecks) ++ (← headerChecks) ++ (← clientPagingChecks))
 
 end Taxis.Tests

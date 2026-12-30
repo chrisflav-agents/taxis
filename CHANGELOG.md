@@ -51,8 +51,9 @@ need action".
   `GET /issues/index` without `q` at most 5000 (it now also takes `offset`) and at most 1000
   `ids`. A full page carries `X-Next-Offset`, the `offset` of the next one. The MCP
   `taxis_list_issues` tool returns 100 issues unless asked for more. `GET /graph` draws at most
-  20000 issues and says `truncated` when there were more. The command-line client pages through
-  `/issues` itself.
+  20000 issues and says `truncated` when there were more. The command-line client (and
+  `Taxis.Client.listIssues`) pages through `/issues` itself, following `X-Next-Offset`, so a
+  `limit` above the page size is still met in full.
 - **`POST /repo-graph/refresh` needs an administrator.**
 
 ### Fixed
