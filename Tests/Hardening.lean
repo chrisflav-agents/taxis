@@ -458,9 +458,36 @@ def urlSegmentChecks : IO (List (String × Bool)) := do
     ("url segments: the Google Docs import refuses a bad id", gdoc matches .error _),
     ("url segments: the forge refuses a path with '..'", file matches .error _)]
 
+/-! ## Response headers -/
+
+/-- The response headers `curl` reports for a `GET` of `url`, lowercased. -/
+def headersOf (url : String) : IO String := do
+  let out ← IO.Process.output { cmd := "curl", args := #["-s", "-D", "-", "-o", "/dev/null", url] }
+  pure out.stdout.toLower
+
+def headerChecks : IO (List (String × Bool)) := do
+  let ctx ← freshContext "headers" { frontendDir := "/tmp/issues-headers-test-frontend" }
+  let (http, base) ← serveLocal (AppHandler.mk ctx)
+  let api ← headersOf s!"{base}/api/health"
+  let missing ← headersOf s!"{base}/api/nothing-here"
+  let static ← headersOf s!"{base}/index.html"
+  let docs ← headersOf s!"{base}/docs"
+  http.shutdown.block
+  let secured (h : String) :=
+    mentions h "x-content-type-options: nosniff" && mentions h "referrer-policy: same-origin"
+  pure [
+    ("headers: an API response carries them", secured api),
+    ("headers: an API error carries them", secured missing),
+    ("headers: a static response carries them", secured static),
+    ("headers: the API reference carries them", secured docs),
+    ("headers: swagger-ui is pinned to one release",
+      mentions OpenApi.docsHtml "swagger-ui-dist@5.36.0/" && !mentions OpenApi.docsHtml "swagger-ui-dist@5/"),
+    ("headers: both swagger-ui files carry an integrity hash",
+      (OpenApi.docsHtml.splitOn "integrity='sha384-").length == 3)]
+
 def hardeningChecks : IO (List (String × Bool)) := do
   pure ((← checkRunChecks) ++ (← checkCredentialChecks) ++ (← fileArtifactChecks) ++
     (← githubLinkChecks) ++ (← sessionChecks) ++ (← jwksRefreshChecks) ++
-    (← sizeLimitChecks) ++ (← urlSegmentChecks))
+    (← sizeLimitChecks) ++ (← urlSegmentChecks) ++ (← headerChecks))
 
 end Taxis.Tests

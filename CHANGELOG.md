@@ -47,3 +47,5 @@ Changes that affect API clients, operators or deployments. Most recent first.
 - Expired sessions are removed hourly by a maintenance loop that runs whatever else is configured.
 - OpenID Connect signing keys are read again once they are an hour old, as well as when a token
   names a key that is not in the cached set.
+- Every response carries `X-Content-Type-Options: nosniff` and `Referrer-Policy: same-origin`.
+- The `/docs` page loads Swagger UI 5.36.0 exactly, with Subresource Integrity hashes.

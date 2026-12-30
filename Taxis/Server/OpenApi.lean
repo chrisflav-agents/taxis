@@ -319,7 +319,11 @@ private def paths : Json := obj [
     [("201", jsonResp "Import result" (schemaObj [("imported", typ "integer"), ("issueIds", arrayOf (typ "integer"))]))])])
 ]
 
-/-- Standalone Swagger UI page (loads Swagger UI from a CDN) pointed at the spec above. -/
+/-- Standalone Swagger UI page pointed at the spec above. Swagger UI comes from a CDN, pinned to
+    one exact release, and the browser only runs it if its bytes match the `integrity` hashes
+    below (Subresource Integrity). To upgrade, change the version in both URLs and replace both
+    hashes with `sha384-` and the base64 SHA-384 of the new files
+    (`openssl dgst -sha384 -binary FILE | base64`). -/
 def docsHtml : String :=
   "<!doctype html>
 <html lang='en'>
@@ -327,11 +331,13 @@ def docsHtml : String :=
   <meta charset='utf-8'/>
   <meta name='viewport' content='width=device-width, initial-scale=1'/>
   <title>taxis API</title>
-  <link rel='stylesheet' href='https://unpkg.com/swagger-ui-dist@5/swagger-ui.css'/>
+  <link rel='stylesheet' href='https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui.css'
+    integrity='sha384-z/AtSaOHGn5MJ5auAHXUypohywlIWLBZo1jeGmhdpVIbCnFhxAH92cwdV41oyINc' crossorigin='anonymous'/>
 </head>
 <body>
   <div id='swagger-ui'></div>
-  <script src='https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js' crossorigin></script>
+  <script src='https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui-bundle.js'
+    integrity='sha384-fUpRgC19yPykTqzdrUbdAg8NTiu16NEKf9U12J+IJWCg8/1mEI8f2+PEIz60Wyd+' crossorigin='anonymous'></script>
   <script>
     window.onload = function () {
       window.ui = SwaggerUIBundle({ url: '/api/openapi.json', dom_id: '#swagger-ui' });

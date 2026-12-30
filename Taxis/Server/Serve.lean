@@ -181,9 +181,20 @@ def serveStatic (ctx : AppContext) (segs : List String) (acceptEncoding : Option
     else
       Response.notFound.text s!"frontend not built (expected assets in {ctx.config.frontendDir})"
 
-instance : Handler AppHandler where
-  ResponseBody := Body.Full
-  onRequest h req := do
+/-- Headers every response carries, API and static files alike: content is never reinterpreted
+    as a type other than the one it is labelled with, and a page's address is not sent along to
+    other sites it links to. -/
+def securityHeaders : List (String × String) :=
+  [("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "same-origin")]
+
+/-- `r` with `securityHeaders` added. -/
+def withSecurityHeaders (r : Response α) : Response α :=
+  let headers := securityHeaders.foldl (init := r.line.headers) fun hs (k, v) =>
+    hs.insert (Header.Name.ofString! k) (Header.Value.ofString! v)
+  { r with line := { r.line with headers } }
+
+/-- Answer one request: the API, the API reference, or a file of the built frontend. -/
+def handleRequest (h : AppHandler) (req : Request Body.Stream) : ContextAsync (Response Body.Full) := do
     if h.ctx.config.verbose then
       let path := "/" ++ "/".intercalate (req.line.uri.path.toDecodedSegments.filter (· ≠ "")).toList
       IO.eprintln s!"[taxis] {req.line.method} {path}"
@@ -239,6 +250,10 @@ instance : Handler AppHandler where
         else if actor.isNone then (Response.withStatus .unauthorized).text "authentication required"
         else (Response.withStatus .forbidden).text "your account does not have access to this instance"
       | _ => serveStatic h.ctx segs (headerValue req "Accept-Encoding") (headerValue req "If-None-Match")
+
+instance : Handler AppHandler where
+  ResponseBody := Body.Full
+  onRequest h req := withSecurityHeaders <$> handleRequest h req
   onFailure _ err := do
     IO.eprintln s!"[issues] connection error: {err}"
 
