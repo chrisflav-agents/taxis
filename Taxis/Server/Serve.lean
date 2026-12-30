@@ -246,7 +246,7 @@ instance : Handler AppHandler where
 partial def sweeperLoop (ctx : AppContext) : Async Unit := do
   let ms : Std.Time.Millisecond.Offset := ⟨Int.ofNat (ctx.config.checkIntervalSeconds * 1000)⟩
   Std.Async.sleep ms
-  let n ← (ctx.withDb Checks.sweep : IO Nat)
+  let n ← (sweepChecks ctx : IO Nat)
   IO.eprintln s!"[issues] check sweep evaluated {n} check(s)"
   sweeperLoop ctx
 

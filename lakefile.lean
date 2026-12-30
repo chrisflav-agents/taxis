@@ -39,6 +39,11 @@ lean_exe taxis where
 lean_exe test where
   root := `Tests
 
+/-- Test modules under `Tests/`, imported by the `test` executable. A library of their own so they
+    compile separately from `Tests.lean`; not a default target. -/
+lean_lib TestSupport where
+  globs := #[.submodules `Tests]
+
 /-- Generates the benchmark fixtures `bench/run.py` measures against. Not a default target: it is
     build tooling, and nothing that ships depends on it. -/
 lean_exe «bench-seed» where

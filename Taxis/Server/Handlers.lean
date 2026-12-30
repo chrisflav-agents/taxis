@@ -9,6 +9,7 @@ import Taxis.Repo
 import Taxis.Plugins
 import Taxis.Crypto
 import Taxis.Checks.Engine
+import Taxis.Server.Checks
 import Taxis.Import
 
 /-!
@@ -569,10 +570,11 @@ def deleteCheckH (ctx : AppContext) (id : Int64) (req : Req) : ApiM ApiResponse 
   | some true => ok (Json.mkObj [("deleted", true)])
   | _ => fail (.notFound s!"check {id} not found")
 
-/-- Evaluate a check now and return its updated state. -/
+/-- Evaluate a check now and return its updated state. The evaluation runs outside the write
+    mutex (`Server.runCheck`), so a slow endpoint holds up this request and no other. -/
 def runCheckH (ctx : AppContext) (id : Int64) (actor : Option Actor) : ApiM ApiResponse := do
   ensureAttachedVisible ctx (Db.checkIssue · ⟨id⟩) actor s!"check {id}"
-  match ← ctx.dbM (Checks.runCheck · ⟨id⟩) with
+  match ← liftIO (runCheck ctx ⟨id⟩) with
   | some c => ok (toJson c)
   | none => fail (.notFound s!"check {id} not found")
 

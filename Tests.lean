@@ -1,4 +1,5 @@
 import Taxis
+import Tests.Hardening
 
 /-!
 # Test suite
@@ -2297,6 +2298,9 @@ def main : IO Unit := do
   for (name, ok) in ← githubStateChecks do check name ok
   for (name, ok) in ← responseLimitChecks do check name ok
   for (name, ok) in ← crossOriginChecks do check name ok
+
+  IO.println "Hardening"
+  for (name, ok) in ← Taxis.Tests.hardeningChecks do check name ok
 
   IO.println "Static files"
   check "static: plain asset path served" (staticSegmentsSafe ["assets", "index-abc123.js"])

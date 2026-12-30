@@ -3,6 +3,7 @@ import Taxis.Server.Response
 import Taxis.Server.Router
 import Taxis.Server.Auth
 import Taxis.Server.Oidc
+import Taxis.Server.Checks
 import Taxis.Server.Handlers
 import Taxis.Server.Serve
 
