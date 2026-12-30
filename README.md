@@ -59,7 +59,9 @@ taxis is an extensible issue tracker built in Lean 4, with a REST API backend an
   The `json-endpoint` check can send an authentication header (`authValue`, optionally under a
   custom `authHeader`) so it can reach a protected endpoint. The credential is never returned by the
   API: a check lists the credentials it holds in `configSecrets`, and an edit that leaves one out
-  keeps it (send `""` to remove it).
+  keeps it as long as `url` and `authHeader` stay the same — an edit changing either must send the
+  credential again (send `""` to remove it). A request carrying the credential follows no
+  redirects.
 - **Context** — a `context` artifact holds free-form prose *beside* an issue rather than in it:
   what was already tried, where the flake actually lives, what the build environment needs. It is
   folded away in the rail behind its title and unfolds as rendered markdown/LaTeX, so it
