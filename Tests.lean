@@ -1,4 +1,5 @@
 import Taxis
+import Tests.Hardening
 
 /-!
 # Test suite
@@ -1283,7 +1284,7 @@ private def crossOriginChecks : IO (List (String × Bool)) := do
     let req : Req := { method, segments, query := fun _ => none, body,
                        header := fun h => hdrs.lookup h }
     (dispatch ctx (← resolveActor ctx req)).run
-  let cookie := ("cookie", s!"issues_session={session}")
+  let cookie := ("cookie", s!"__Host-issues_session={session}")
   let create (hdrs : List (String × String)) :=
     send .post ["issues"] hdrs (Json.mkObj [("title", "t")]).compress
   let isOk (r : Except ApiError ApiResponse) := match r with | .ok _ => true | .error _ => false
@@ -1473,7 +1474,7 @@ private def oidcEndToEndChecks : IO (List (String × Bool)) := do
   ctx.withDb (Db.createSession · ghSession gh.id sessionTtl)
   let ghPat := "issues_pat_ghsecret"
   let _ ← ctx.withDb (createToken · gh.id "cli" (Crypto.sha256Hex ghPat) "issues_pat_g")
-  let ghCookie := s!"issues_session={ghSession}"
+  let ghCookie := s!"__Host-issues_session={ghSession}"
   let sameSite := ("sec-fetch-site", "same-origin")
   -- As the server sees it: the actor resolved from the request's credentials first.
   let run (method : Std.Http.Method) (segments : List String) (hdrs : List (String × String))
@@ -1490,7 +1491,7 @@ private def oidcEndToEndChecks : IO (List (String × Bool)) := do
       | .error _ => []
     pure (r, params, cookieValue (respHeader r "Set-Cookie"))
   let withSession (session : String) (b : Option String) :=
-    b.map (s!"issues_session={session}; __Host-taxis_oidc={·}")
+    b.map (s!"__Host-issues_session={session}; __Host-taxis_oidc={·}")
   let (linkStart, params6, b6) ← startLink [("cookie", ghCookie), sameSite]
   fake.approve params6 "code-6" (claimsFor (nonceOf params6) "gh-pyle-sub" "someone@op.test")
   let linked ← callback params6 "code-6" (withSession ghSession b6)
@@ -1539,12 +1540,12 @@ private def oidcEndToEndChecks : IO (List (String × Bool)) := do
     ("and links nothing", (← ctx.withDb (getIdentity · issuer "gh-second-sub")).isNone)]
   -- An actor sees their own identities, and may unlink them; no one else may.
   let mine (session : String) := do
-    match ← run .get ["me", "identities"] [("cookie", s!"issues_session={session}")] with
+    match ← run .get ["me", "identities"] [("cookie", s!"__Host-issues_session={session}")] with
     | .ok r => pure r.body.compress
     | .error _ => pure ""
   let ghIds ← mine ghSession
   let unlink (session : String) := run .delete ["me", "identities"]
-    [("cookie", s!"issues_session={session}")] [("issuer", issuer), ("subject", "gh-pyle-sub")]
+    [("cookie", s!"__Host-issues_session={session}")] [("issuer", issuer), ("subject", "gh-pyle-sub")]
   let byOther ← unlink bossSession
   let byOwner ← unlink ghSession
   out := out ++ [
@@ -1865,7 +1866,8 @@ def main : IO Unit := do
     -- after a store rename); it degrades in the rendered display instead.
     check "file payload tolerates unconfigured store"
       ((← h.validate (Json.mkObj [("store", "nope"), ("key", "k")])) |>.toOption |>.isSome)
-    let unknownStore ← h.render (Json.mkObj [("store", "nope"), ("key", "k")])
+    let fileIssue ← createIssue db { title := "files" }
+    let unknownStore ← h.renderOn db fileIssue.id (Json.mkObj [("store", "nope"), ("key", "k")])
     check "unknown store degrades in display"
       (unknownStore.url.isNone && unknownStore.label == "k — store 'nope' not configured")
     -- Configure a store, at which point the same payload becomes valid and renders to a link.
@@ -1875,7 +1877,14 @@ def main : IO Unit := do
     check "store lookup by name" ((← Plugins.fileStore? "test").isSome)
     check "file payload accepted with configured store"
       ((← h.validate (Json.mkObj [("store", "test"), ("key", "uploads/a.png")])) |>.toOption |>.isSome)
-    let display ← h.render (Json.mkObj [("store", "test"), ("key", "uploads/a.png"), ("name", "a.png"), ("size", (2048 : Nat))])
+    let aPng := Json.mkObj [("store", "test"), ("key", "uploads/a.png"), ("name", "a.png"), ("size", (2048 : Nat))]
+    -- A link is only signed for a key this server issued, on the issue it was issued for.
+    check "file renders no link for a key the server did not issue"
+      ((← h.renderOn db fileIssue.id aPng).url.isNone)
+    recordFileUpload db "test" "uploads/a.png" none (some fileIssue.id)
+    check "file renders no link without its issue" ((← h.render aPng).url.isNone)
+    check "file renders no link on another issue" ((← h.renderOn db parent.id aPng).url.isNone)
+    let display ← h.renderOn db fileIssue.id aPng
     check "file renders name and size" (display.label == "a.png (2.0 KB)")
     check "file renders a signed link under the store prefix"
       (display.url.any fun url =>
@@ -2312,6 +2321,9 @@ def main : IO Unit := do
   for (name, ok) in ← githubStateChecks do check name ok
   for (name, ok) in ← responseLimitChecks do check name ok
   for (name, ok) in ← crossOriginChecks do check name ok
+
+  IO.println "Hardening"
+  for (name, ok) in ← Taxis.Tests.hardeningChecks do check name ok
 
   IO.println "Static files"
   check "static: plain asset path served" (staticSegmentsSafe ["assets", "index-abc123.js"])

@@ -41,6 +41,11 @@ private def jsonBody (schema : Json) : Json :=
 private def jsonResp (desc : String) (schema : Json) : Json :=
   obj [("description", str desc), ("content", obj [("application/json", obj [("schema", schema)])])]
 private def emptyResp (desc : String) : Json := obj [("description", str desc)]
+/-- `resp` carrying `X-Next-Offset`, which a list endpoint sends with a full page. -/
+private def withNextOffsetHeader (resp : Json) : Json :=
+  resp.setObjVal! "headers" (obj [("X-Next-Offset", obj [
+    ("description", str "Sent when this page is full: the `offset` the next page starts at. Absent on the last page"),
+    ("schema", typ "integer")])])
 
 private def responses (rs : List (String × Json)) : Json :=
   obj (rs ++ [("default", jsonResp "Error" (ref "Error"))])
@@ -90,7 +95,9 @@ private def schemas : Json := obj [
   -- agrees. Declaring `ArtifactInput` here made the one field the endpoint does not want the
   -- one field the spec demanded.
   ("ArtifactPatch", schemaObj [("kind", typ "string"), ("payload", typ "object")] []),
+  -- `config` without its secret fields; `configSecrets` names the ones that hold a value.
   ("Check", schemaObj [("id", typ "integer"), ("kind", typ "string"), ("config", typ "object"),
+    ("configSecrets", arrayOf (typ "string")),
     ("status", enumStr ["pending", "passing", "failing", "error"]), ("detail", nullable "string"),
     ("lastRun", nullable "integer")]),
   ("CheckInput", schemaObj [("kind", typ "string"), ("config", typ "object")] ["kind"]),
@@ -141,7 +148,9 @@ private def schemas : Json := obj [
     ("locked", typ "boolean"), ("labels", arrayOf (typ "integer")), ("parent", nullable "integer"),
     ("dependencies", arrayOf (typ "integer")), ("assignees", arrayOf (typ "integer")),
     ("deadline", nullable "integer")]),
-  ("Graph", schemaObj [("nodes", arrayOf (ref "GraphNode"))]),
+  ("Graph", schemaObj [("nodes", arrayOf (ref "GraphNode")),
+    ("truncated", obj [("type", str "boolean"),
+      ("description", str "True when there were more visible issues than the 20000 nodes drawn")])]),
   ("RepoNode", schemaObj [("id", typ "string"), ("url", typ "string"), ("name", typ "string"),
     ("issues", arrayOf (typ "integer")), ("attached", typ "boolean"),
     ("ecosystem", nullable "string"), ("error", nullable "string")]),
@@ -166,15 +175,19 @@ private def paths : Json := obj [
   ("/filestores/{name}/upload-url", obj [("post", operation "Files"
     "Mint a presigned upload URL; PUT the file there, then attach a `file` artifact with the returned key"
     [obj [("name", str "name"), ("in", str "path"), ("required", jtrue), ("schema", typ "string")]]
-    (some (jsonBody (schemaObj [("filename", typ "string"), ("contentType", typ "string")] ["filename"])))
+    (some (jsonBody (schemaObj [("filename", typ "string"), ("contentType", typ "string"),
+      ("issue", obj [("type", str "integer"),
+        ("description", str "The issue the file is for. The returned key can then only be attached there; without it the key is bound to the first issue its uploader attaches it to")])]
+      ["filename"])))
     [("200", jsonResp "Upload target" (ref "UploadUrl"))])]),
-  ("/graph", obj [("get", operation "Issues" "Every visible issue as a graph node, carrying both edge relations (dependencies and parent)" [] none
+  ("/graph", obj [("get", operation "Issues" "Visible issues as graph nodes, carrying both edge relations (dependencies and parent): at most 20000, with `truncated` set when there were more" [] none
     [("200", jsonResp "Graph" (ref "Graph"))])]),
   ("/repo-graph", obj [("get", operation "Repositories" "Dependency graph of attached repositories"
     [queryParam "external" "Include dependencies on repositories that are not attached"] none
     [("200", jsonResp "Repository graph" (ref "RepoGraph"))])]),
-  ("/repo-graph/refresh", obj [("post", operation "Repositories" "Discard cached dependency resolutions" [] none
-    [("200", jsonResp "Refreshed" (schemaObj [("refreshed", typ "boolean")]))])]),
+  ("/repo-graph/refresh", obj [("post", operation "Repositories" "Discard cached dependency resolutions. Administrators only" [] none
+    [("200", jsonResp "Refreshed" (schemaObj [("refreshed", typ "boolean")])),
+     ("403", jsonResp "Not an administrator" (ref "Error"))])]),
 
   ("/me", obj [("get", operation "Auth" "The current authenticated actor" [] none
     [("200", jsonResp "Actor" (ref "Actor")), ("401", emptyResp "Not authenticated")])]),
@@ -207,7 +220,7 @@ private def paths : Json := obj [
     [("200", emptyResp "Logged out")])]),
   ("/auth/dev-login", obj [("post", operation "Auth" "Development-only email login (gated by auth.devLogin / ISSUES_DEV_LOGIN)"
     [] (some (jsonBody (schemaObj [("email", typ "string"), ("displayName", typ "string")] ["email"])))
-    [("200", jsonResp "Session" (schemaObj [("token", typ "string"), ("actor", ref "Actor")]))])]),
+    [("200", jsonResp "Session" (schemaObj [("actor", ref "Actor")]))])]),
 
   ("/actors", obj [
     ("get", operation "Actors" "List actors" [] none [("200", jsonResp "Actors" (arrayOf (ref "PublicActor")))]),
@@ -240,15 +253,17 @@ private def paths : Json := obj [
        queryParam "q" "LIKE text search on title/description", queryParam "assignee" "Filter by assignee id",
        queryParam "parent" "Filter to the direct children of this issue id",
        queryParam "summary" "Set to 1 to omit the description and goal fields from each row",
-       queryParam "limit" "Maximum number of issues to return", queryParam "offset" "Number of issues to skip"]
-      none [("200", jsonResp "Issues" (arrayOf (ref "Issue")))]),
+       queryParam "limit" "Maximum number of issues to return: 1000 when not given, and at most 1000",
+       queryParam "offset" "Number of issues to skip"]
+      none [("200", withNextOffsetHeader (jsonResp "Issues" (arrayOf (ref "Issue"))))]),
     ("post", operation "Issues" "Create an issue" [] (some (jsonBody (ref "IssueInput"))) [("201", jsonResp "Created" (ref "Issue"))])]),
   ("/issues/index", obj [
-    ("get", operation "Issues" "Visible issues as {id, title, parent} — enough to name an issue in a breadcrumb trail or a picker. Filtered, this names a known handful or searches for one; unfiltered it returns every visible issue, which grows with the tracker"
-      [queryParam "ids" "Comma-separated issue ids: name exactly these",
+    ("get", operation "Issues" "Visible issues as {id, title, parent} — enough to name an issue in a breadcrumb trail or a picker. Filtered, this names a known handful or searches for one; unfiltered it returns the visible issues a page of at most 5000 at a time (follow X-Next-Offset for the rest)"
+      [queryParam "ids" "Comma-separated issue ids: name exactly these (at most 1000 per request)",
        queryParam "q" "Search titles by substring, or an issue by its number (capped at 50 matches unless limit says otherwise)",
-       queryParam "limit" "Maximum number of entries to return (at most 200 with a search)"]
-      none [("200", jsonResp "Issue index" (arrayOf (ref "IssueIndexEntry")))])]),
+       queryParam "limit" "Maximum number of entries to return (at most 200 with a search, at most 5000 without; 5000 when not given)",
+       queryParam "offset" "Number of entries to skip"]
+      none [("200", withNextOffsetHeader (jsonResp "Issue index" (arrayOf (ref "IssueIndexEntry"))))])]),
   ("/issues/repos", obj [
     ("get", operation "Issues" "Which repository each of the named issues is about: the one an artifact of the issue names, or — failing that — the one named by an artifact of its nearest visible ancestor. `repo` is null where nothing up the chain names one"
       [queryParam "ids" "Comma-separated issue ids: answer for exactly these (at most 100 per request)"]
@@ -314,7 +329,11 @@ private def paths : Json := obj [
     [("201", jsonResp "Import result" (schemaObj [("imported", typ "integer"), ("issueIds", arrayOf (typ "integer"))]))])])
 ]
 
-/-- Standalone Swagger UI page (loads Swagger UI from a CDN) pointed at the spec above. -/
+/-- Standalone Swagger UI page pointed at the spec above. Swagger UI comes from a CDN, pinned to
+    one exact release, and the browser only runs it if its bytes match the `integrity` hashes
+    below (Subresource Integrity). To upgrade, change the version in both URLs and replace both
+    hashes with `sha384-` and the base64 SHA-384 of the new files
+    (`openssl dgst -sha384 -binary FILE | base64`). -/
 def docsHtml : String :=
   "<!doctype html>
 <html lang='en'>
@@ -322,11 +341,13 @@ def docsHtml : String :=
   <meta charset='utf-8'/>
   <meta name='viewport' content='width=device-width, initial-scale=1'/>
   <title>taxis API</title>
-  <link rel='stylesheet' href='https://unpkg.com/swagger-ui-dist@5/swagger-ui.css'/>
+  <link rel='stylesheet' href='https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui.css'
+    integrity='sha384-z/AtSaOHGn5MJ5auAHXUypohywlIWLBZo1jeGmhdpVIbCnFhxAH92cwdV41oyINc' crossorigin='anonymous'/>
 </head>
 <body>
   <div id='swagger-ui'></div>
-  <script src='https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js' crossorigin></script>
+  <script src='https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui-bundle.js'
+    integrity='sha384-fUpRgC19yPykTqzdrUbdAg8NTiu16NEKf9U12J+IJWCg8/1mEI8f2+PEIz60Wyd+' crossorigin='anonymous'></script>
   <script>
     window.onload = function () {
       window.ui = SwaggerUIBundle({ url: '/api/openapi.json', dom_id: '#swagger-ui' });

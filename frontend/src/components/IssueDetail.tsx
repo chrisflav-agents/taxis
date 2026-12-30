@@ -560,7 +560,7 @@ export function IssueDetail({ id, me }: { id: number; me: Actor | null }) {
             title="Edit check"
             kinds={plugins?.checkKinds ?? []}
             issue={issue.id}
-            existing={{ kind: editCheck.kind, value: editCheck.config }}
+            existing={{ kind: editCheck.kind, value: editCheck.config, storedSecrets: editCheck.configSecrets ?? [] }}
             onClose={() => setEditCheck(null)}
             onSubmit={(_kind, value) => api.updateCheck(editCheck.id, value)}
             onDone={() => { setEditCheck(null); load(); }}

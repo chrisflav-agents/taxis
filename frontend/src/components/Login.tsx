@@ -94,8 +94,24 @@ function AccountMenu({ me, auth, onChange }: { me: Actor; auth: Session | null; 
 // The sign-in buttons themselves, without the bar around them — the same set is offered in the top
 // bar of an open instance and in the middle of the page of a private one, and two copies would
 // drift the moment a fourth method is added.
+// The message of a sign-in the server refused on the way back from the provider, if this page load
+// is the redirect carrying one.
+function signInErrorFromUrl(): string | null {
+  return new URLSearchParams(window.location.search).get("signInError");
+}
+
+// Drop `signInError` from the address bar once it is shown, so a reload does not show it again.
+function clearSignInErrorFromUrl() {
+  const url = new URL(window.location.href);
+  if (!url.searchParams.has("signInError")) return;
+  url.searchParams.delete("signInError");
+  window.history.replaceState(window.history.state, "", url.pathname + url.search + url.hash);
+}
+
 function SignInButtons({ auth, primary }: { auth: Session | null; primary?: boolean }) {
-  const [signInError, setSignInError] = useState<string | null>(null);
+  // A sign-in the server refused after the provider's round trip comes back as `?signInError=…`.
+  const [signInError, setSignInError] = useState<string | null>(signInErrorFromUrl);
+  useEffect(() => { if (signInError) clearSignInErrorFromUrl(); }, [signInError]);
   // On the full-page gate these buttons are the only thing to do, so the first one leads.
   const cls = (first: boolean) => (primary && first ? "primary" : undefined);
   const providers = auth?.oidcProviders ?? [];

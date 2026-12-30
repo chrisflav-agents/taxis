@@ -79,6 +79,10 @@ structure Config where
       which is a personal-access token used for GitHub *API calls*, not login. -/
   githubClientId : Option String := none
   githubClientSecret : Option String := none
+  /-- Whether a GitHub sign-in whose verified email matches an existing actor (ignoring case) may
+      link to that actor, as `linkVerifiedEmail` does for an OpenID Connect provider. Off, such a
+      sign-in is refused and the person links GitHub some other way. -/
+  githubLinkVerifiedEmail : Bool := false
   /-- Personal-access token used for GitHub API calls by import/check plugins. -/
   githubToken : Option String := none
   /-- Interval in seconds for the background check sweeper; `0` disables it. -/
@@ -116,6 +120,11 @@ structure Config where
   verbose : Bool := false
 deriving Inhabited
 
+/-- Whether the tracker is served over https, which is what decides whether its cookies are
+    `Secure` and carry the `__Host-` prefix. -/
+def Config.secureCookies (c : Config) : Bool :=
+  c.publicBaseUrl.startsWith "https"
+
 /-- Whether GitHub sign-in is actually usable.
 
     A client id without its secret is a sign-in method only in the sense that there is a button:
@@ -125,6 +134,11 @@ deriving Inhabited
     handler that has to finish the job. -/
 def Config.githubConfigured (c : Config) : Bool :=
   c.githubClientId.isSome && c.githubClientSecret.isSome
+
+/-- Whether `email` is one of the `adminEmails`, ignoring ASCII case: sign-in providers do not
+    keep the case an address was written in, as the configuration does not either. -/
+def Config.isAdminEmail (c : Config) (email : String) : Bool :=
+  c.adminEmails.any (·.toLower == email.toLower)
 
 /-- The configured OpenID Connect provider named `name`. -/
 def Config.oidcProvider? (c : Config) (name : String) : Option OidcProvider :=
@@ -435,6 +449,7 @@ private def knownKeys : List (List String) :=
    ["auth", "private"], ["auth", "readGroups"],
    ["auth", "google", "clientId"], ["auth", "google", "clientSecret"], ["auth", "oidc"],
    ["auth", "github", "clientId"], ["auth", "github", "clientSecret"],
+   ["auth", "github", "linkVerifiedEmail"],
    ["github", "token"]]
 
 /-- Keys of the configuration file that are not settings. A mistyped key is otherwise
@@ -492,6 +507,8 @@ def Config.load (configPath : Option System.FilePath := none)
     oidcProviders := ← s.oidc
     githubClientId := ← s.str "ISSUES_GITHUB_CLIENT_ID" ["auth", "github", "clientId"]
     githubClientSecret := ← s.str "ISSUES_GITHUB_CLIENT_SECRET" ["auth", "github", "clientSecret"]
+    githubLinkVerifiedEmail :=
+      (← s.bool "ISSUES_GITHUB_LINK_VERIFIED_EMAIL" ["auth", "github", "linkVerifiedEmail"]).getD false
     githubToken := ← s.str "ISSUES_GITHUB_TOKEN" ["github", "token"]
     checkIntervalSeconds := (← s.nat "ISSUES_CHECK_INTERVAL" ["checkInterval"]).getD 0
     repoDepsTtlSeconds := (← s.nat "ISSUES_REPO_DEPS_TTL" ["repoDepsTtl"]).getD 3600

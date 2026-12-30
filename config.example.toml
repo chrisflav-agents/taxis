@@ -70,6 +70,9 @@ readGroups = []
 [auth.github]
 # clientId = "…"
 # clientSecret = "…"
+# Let a GitHub sign-in whose verified email matches an existing actor (ignoring case) sign in as
+# that actor. Off by default: such a sign-in is refused.
+# linkVerifiedEmail = false
 
 # OpenID Connect providers — one [[auth.oidc]] block each, none by default; each is a "Sign in
 # with <label>" button. Register <baseUrl>/auth/oidc/<name>/callback as the redirect URI. See the

@@ -14,7 +14,8 @@ Config fields:
 * `op` — one of `eq`, `ne`, `lt`, `le`, `gt`, `ge`, `contains`, `exists`, `truthy`.
 * `value` — the value to compare against (ignored by `exists`/`truthy`).
 * `authValue` — an optional authentication credential sent as a request header, so the check can
-  reach a protected endpoint (e.g. `Bearer <token>`).
+  reach a protected endpoint (e.g. `Bearer <token>`). A secret field: never returned by the API.
+  A request carrying it does not follow redirects.
 * `authHeader` — the header name to send `authValue` under (defaults to `Authorization`).
 -/
 
@@ -73,26 +74,14 @@ private def validate (config : Json) : Except String Unit := do
   let _ ← config.getObjValAs? String "url"
   pure ()
 
-/-- Evaluate the `json-endpoint` check. -/
-def jsonEndpointEvaluate (_db : Db.Conn) (config : Json) (_issue : Issue) (_artifacts : Array Artifact) :
-    IO (CheckStatus × Option String) := do
-  let get (f : String) := (config.getObjValAs? String f).toOption
-  let some url := get "url" | return (.error, some "config missing 'url'")
-  let path := (get "path").getD ""
-  let op := ((get "op").getD "exists").trimAscii.toString
-  let expected := (get "value").getD ""
-  -- Optional authentication: send `authValue` under `authHeader` (default `Authorization`), so the
-  -- check can reach a protected endpoint.
-  let baseHeaders := #[("Accept", "application/json"), ("User-Agent", "issues-tracker")]
-  let headers := match (get "authValue").map (·.trimAscii.toString) with
-    | some v => if v.isEmpty then baseHeaders else
-        let name := match (get "authHeader").map (·.trimAscii.toString) with
-          | some h => if h.isEmpty then "Authorization" else h
-          | none => "Authorization"
-        baseHeaders.push (name, v)
-    | none => baseHeaders
-  match ← Http.requestJson "GET" url headers (limits := Http.Limits.userUrl) with
-  | .error e => return (.error, some s!"fetch failed: {e}")
+/-- Fetch `url` and evaluate `op` against the value at `path` of the response. -/
+private def fetchAndCompare (url : String) (headers : Array (String × String)) (path op expected : String)
+    (limits : Http.Limits := Http.Limits.userUrl) : IO (CheckStatus × Option String) := do
+  match ← Http.requestJson "GET" url headers (limits := limits) with
+  | .error e =>
+    let note := if limits.noRedirects && e.startsWith "HTTP 3" then
+        " (redirects are not followed for a request that carries a credential)" else ""
+    return (.error, some s!"fetch failed: {e}{note}")
   | .ok j =>
     match getPath j path with
     | none =>
@@ -110,6 +99,36 @@ def jsonEndpointEvaluate (_db : Db.Conn) (config : Json) (_issue : Issue) (_arti
         let cond := if op == "exists" || op == "truthy" then op else s!"{op} {expected}"
         return (.failing, some s!"{path} = {actual}  (expected {cond})")
 
+/-- Evaluate the `json-endpoint` check. -/
+def jsonEndpointEvaluate (_db : Db.Conn) (config : Json) (_issue : Issue) (_artifacts : Array Artifact) :
+    IO (CheckStatus × Option String) := do
+  let get (f : String) := (config.getObjValAs? String f).toOption
+  let some url := get "url" | return (.error, some "config missing 'url'")
+  let path := (get "path").getD ""
+  let op := ((get "op").getD "exists").trimAscii.toString
+  let expected := (get "value").getD ""
+  -- Optional authentication: send `authValue` under `authHeader` (default `Authorization`), so the
+  -- check can reach a protected endpoint.
+  let baseHeaders := #[("Accept", "application/json"), ("User-Agent", "issues-tracker")]
+  let headers : Array (String × String) := match (get "authValue").map (·.trimAscii.toString) with
+    | some v => if v.isEmpty then baseHeaders else
+        let name := match (get "authHeader").map (·.trimAscii.toString) with
+          | some h => if h.isEmpty then "Authorization" else h
+          | none => "Authorization"
+        baseHeaders.push (name, v)
+    | none => baseHeaders
+  -- The credential is a secret field (never returned by the API), so it does not appear in the
+  -- detail either — an endpoint that echoes its request headers would otherwise put it there.
+  let hide (d : Option String) : Option String :=
+    match (get "authValue").map (·.trimAscii.toString) with
+    | some v => if v.isEmpty then d else d.map (·.replace v "[credential]")
+    | none => d
+  -- A request carrying the credential follows no redirect, so the credential only ever goes to
+  -- the URL it was configured for.
+  let limits := { Http.Limits.userUrl with noRedirects := headers.size > baseHeaders.size }
+  let (status, detail) ← fetchAndCompare url headers path op expected limits
+  return (status, hide detail)
+
 /-- Check: assert a condition on a value fetched from a JSON URL. -/
 def jsonEndpointHandler : CheckHandler where
   kind := "json-endpoint"
@@ -123,7 +142,9 @@ def jsonEndpointHandler : CheckHandler where
     { name := "value", label := "Expected value", placeholder := some "ok",
       help := some "Compared against the value at the path (ignored by exists/truthy)" },
     { name := "authValue", label := "Auth credential", placeholder := some "Bearer <token>",
-      help := some "Optional; sent as a request header so the check can reach a protected endpoint" },
+      help := some "Optional; sent as a request header so the check can reach a protected endpoint. \
+        Must be entered again when the URL or the header name changes",
+      secret := true, boundTo := #["url", "authHeader"] },
     { name := "authHeader", label := "Auth header name", placeholder := some "Authorization",
       help := some "Header the credential is sent under (defaults to Authorization)" }]
   validateConfig := validate

@@ -25,11 +25,17 @@ open Lean
 
 namespace Taxis.Http
 
-/-- An HTTP response: numeric status and raw body. -/
+/-- An HTTP response: numeric status and raw body, and the values of the response headers the
+    request asked to read (`request`'s `readHeaders`) that were present. -/
 structure Response where
   status : Nat
   body : String
+  headers : Array (String × String) := #[]
 deriving Repr
+
+/-- The value of response header `name` (ignoring case), if it was asked for and present. -/
+def Response.header? (r : Response) (name : String) : Option String :=
+  (r.headers.find? (·.1.toLower == name.toLower)).map (·.2)
 
 /-- Quote a string for a curl config file: double quotes, with backslash escapes for the
     characters curl's config parser interprets (`\\`, `\"`, and the control characters `\n`, `\r`,
@@ -60,6 +66,9 @@ structure Limits where
   /-- Use `http` or `https` only, for the request and for every redirect it follows: no `file`,
       `gopher`, `dict` or any other scheme `curl` would otherwise accept in a URL it is given. -/
   webOnly : Bool := false
+  /-- Do not follow redirects: a `3xx` answer is the response. For a request carrying a
+      credential, which must only go to the host it was given for. -/
+  noRedirects : Bool := false
 deriving Repr
 
 /-- Whether `url` is plain `http` to a loopback host: `localhost`, `127.0.0.1` or `[::1]`, with
@@ -105,16 +114,21 @@ def Limits.outbound (url : String) : Limits :=
     `data-raw` rather than `data-binary`: it is the one data option that never reads a value
     starting with `@` as a file name to upload. -/
 def curlConfig (method : String) (url : String) (headers : Array (String × String) := #[])
-    (body : Option String := none) (caBundle : Option String := none) (limits : Limits := {}) :
-    String :=
-  let lines : Array String := #[
-    "silent", "show-error", "location",
+    (body : Option String := none) (caBundle : Option String := none) (limits : Limits := {})
+    (readHeaders : Array String := #[]) : String :=
+  -- Each header asked for goes on a line of its own before the status code (`%header{…}`, curl
+  -- 7.84 and later), empty when the response did not carry it.
+  let headerOut := String.join (readHeaders.toList.map fun h => "\n%header{" ++ h ++ "}")
+  let lines : Array String := #["silent", "show-error"]
+  let lines := if limits.noRedirects then lines else lines.push "location"
+  let lines := lines ++ #[
     s!"request = {curlQuote method}",
-    s!"write-out = {curlQuote "\n%{http_code}"}"]
+    s!"write-out = {curlQuote (headerOut ++ "\n%{http_code}")}"]
   let lines := if limits.httpsOnly then lines.push s!"proto = {curlQuote "=https"}"
     else if limits.webOnly then lines.push s!"proto = {curlQuote "=http,https"}"
     else lines
-  -- Redirects are followed (`location`); where any request is bounded, so are they.
+  -- Redirects are followed (`location`) unless `noRedirects`; where any request is bounded, so
+  -- are they.
   let bounded := limits.httpsOnly || limits.maxTime.isSome || limits.maxFilesize.isSome
   let lines := if limits.webOnly && !limits.httpsOnly then
       lines.push s!"proto-redir = {curlQuote "=http,https"}"
@@ -170,8 +184,8 @@ where
     one through), so the output is read up to the bound and `curl` stopped past it. -/
 def request (method : String) (url : String)
     (headers : Array (String × String) := #[]) (body : Option String := none)
-    (limits : Limits := {}) : IO (Except String Response) := do
-  let config := curlConfig method url headers body (← caBundleFromEnv) limits
+    (limits : Limits := {}) (readHeaders : Array String := #[]) : IO (Except String Response) := do
+  let config := curlConfig method url headers body (← caBundleFromEnv) limits readHeaders
   let child ← try
       IO.Process.spawn { cmd := "curl", args := #["-K", "-"],
                          stdin := .piped, stdout := .piped, stderr := .piped }
@@ -191,14 +205,21 @@ def request (method : String) (url : String)
     return .error s!"curl exited {exitCode}: {stderr.trimAscii}"
   let some stdout := String.fromUTF8? stdoutBytes
     | return .error "response is not valid UTF-8"
-  -- The body is followed by a final line containing the HTTP status code.
+  -- The body is followed by a line per header asked for, and a final line containing the HTTP
+  -- status code.
   let parts := stdout.splitOn "\n"
   match parts.getLast? with
   | none => return .error "malformed curl output"
   | some statusStr =>
-    let bodyStr := "\n".intercalate parts.dropLast
+    let rest := parts.dropLast
+    if rest.length < readHeaders.size then return .error "malformed curl output"
+    let bodyStr := "\n".intercalate (rest.take (rest.length - readHeaders.size))
+    let values := rest.drop (rest.length - readHeaders.size)
+    let respHeaders := (readHeaders.toList.zip values).filterMap fun (h, v) =>
+      let v := v.trimAscii.toString
+      if v.isEmpty then none else some (h, v)
     match statusStr.trimAscii.toString.toNat? with
-    | some status => return .ok { status, body := bodyStr }
+    | some status => return .ok { status, body := bodyStr, headers := respHeaders.toArray }
     | none => return .error s!"could not parse status: {statusStr}"
 
 /-- The message to show for a failed response: the server's own `{"error": "..."}` when the body

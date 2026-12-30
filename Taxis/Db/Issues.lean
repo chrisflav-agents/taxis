@@ -541,7 +541,7 @@ private def IndexRow.toEntry (r : IndexRow) : IssueIndexEntry :=
     actually see — a limit applied before the filter would silently return short pages. -/
 def listIssueIndex (db : Conn) (actorGroups : Option (Array GroupId))
     (ids : Option (Array IssueId) := none) (q : Option String := none)
-    (limit : Option Nat := none) : IO (Array IssueIndexEntry) := do
+    (limit : Option Nat := none) (offset : Nat := 0) : IO (Array IssueIndexEntry) := do
   -- An explicitly empty id set asks for nothing; `IN ()` is not valid SQL, and a query is not
   -- needed to answer it.
   if ids == some #[] then return #[]
@@ -559,7 +559,7 @@ def listIssueIndex (db : Conn) (actorGroups : Option (Array GroupId))
      WHERE (" ++ visibilitySql actorGroups ++ ")
        AND (?1 IS NULL OR i.title LIKE ?1 OR i.id = ?2)" ++ idSql ++
     -- The same order `listIssues` returns, so a picker offers recently-touched issues first.
-    s!" ORDER BY i.updated_at DESC, i.id DESC LIMIT {lim}")
+    s!" ORDER BY i.updated_at DESC, i.id DESC LIMIT {lim} OFFSET {offset}")
   SQLite.NullableQueryParam.bind stmt 1 qlike
   SQLite.NullableQueryParam.bind stmt 2 qId
   pure ((← (stmt.resultsAs IndexRow).toArray).map IndexRow.toEntry)
@@ -621,11 +621,14 @@ deriving SQLite.Row, Inhabited
 
     A dependency on an issue the reader may not see is dropped rather than drawn, so the graph
     never hints at what visibility hides — the same rule the edge list was filtered by before. -/
-def graphNodes (db : Conn) (actorGroups : Option (Array GroupId)) : IO (Array GraphNode) := do
+def graphNodes (db : Conn) (actorGroups : Option (Array GroupId)) (limit : Option Nat := none) :
+    IO (Array GraphNode) := do
+  -- SQLite reads a negative LIMIT as "no limit".
+  let lim : Int := match limit with | some n => n | none => -1
   let rows ← queryAll db GraphRow
     ("SELECT i.id, i.title, i.state, i.locked, i.parent_id, i.deadline FROM issues i
       WHERE (" ++ visibilitySql actorGroups ++ ")
-      ORDER BY i.updated_at DESC, i.id DESC")
+      ORDER BY i.updated_at DESC, i.id DESC" ++ s!" LIMIT {lim}")
   let relAll (table col : String) : IO (Std.HashMap Int64 (Array Int64)) := do
     pure (groupRel (← queryAll db RelRow
       s!"SELECT issue_id, {col} FROM {table} ORDER BY issue_id, {col}"))

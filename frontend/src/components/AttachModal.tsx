@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { FileStore, PluginKind, PublicActor } from "../types";
+import type { FieldSpec, FileStore, PluginKind, PublicActor } from "../types";
 import { api } from "../api";
 import { Modal } from "./Modal";
 import { AutoTextarea } from "./AutoTextarea";
@@ -33,7 +33,8 @@ function putFile(url: string, headers: Record<string, string>, file: File, onPro
 // Drop zone for the `file` artifact kind: pick a store, upload straight to it through a presigned
 // URL, and hand the resulting object coordinates back so they land in the form fields below —
 // which stay visible and editable, and are what actually gets attached.
-function FileUpload({ onUploaded, onError }: {
+function FileUpload({ issue, onUploaded, onError }: {
+  issue?: number;
   onUploaded: (payload: { store: string; key: string; name: string; mime: string; size: number }) => void;
   onError: (msg: string) => void;
 }) {
@@ -58,7 +59,7 @@ function FileUpload({ onUploaded, onError }: {
     if (!store || progress != null) return;
     const mime = file.type || "application/octet-stream";
     setProgress(0);
-    api.uploadTarget(store, file.name, mime)
+    api.uploadTarget(store, file.name, mime, issue)
       .then((target) =>
         putFile(target.url, target.headers, file, setProgress).then(() => {
           setProgress(null);
@@ -182,7 +183,9 @@ export function AttachModal({
 }: {
   title: string;
   kinds: PluginKind[];
-  existing?: { kind: string; value: unknown };
+  /** `storedSecrets` names the secret fields that hold a value on the server: their values are
+   *  never sent to the client, so the form leaves them as stored unless a new one is typed in. */
+  existing?: { kind: string; value: unknown; storedSecrets?: string[] };
   /** The issue being attached to. Only a `markdown` field uses it, and only for its preview. */
   issue?: number;
   onClose: () => void;
@@ -192,7 +195,7 @@ export function AttachModal({
   const [kind, setKind] = useState(existing?.kind ?? "");
   // Seeded from the stored payload so an edit starts from what is there rather than from blank —
   // the schema's field names are exactly the payload's keys.
-  const [values, setValues] = useState<Record<string, string | boolean>>(() => {
+  const [initial] = useState<Record<string, string | boolean>>(() => {
     if (!existing) return {};
     const stored = (existing.value ?? {}) as Record<string, unknown>;
     const seeded: Record<string, string | boolean> = {};
@@ -202,9 +205,18 @@ export function AttachModal({
     }
     return seeded;
   });
+  const [values, setValues] = useState<Record<string, string | boolean>>(initial);
   const [err, setErr] = useState<string | null>(null);
+  // Secret fields with a stored value the user asked to remove.
+  const [cleared, setCleared] = useState<Record<string, boolean>>({});
+  const stored = new Set(existing?.storedSecrets ?? []);
 
   const selected = kinds.find((k) => k.kind === kind);
+  // The fields a stored secret is bound to that this edit changes: the server keeps the stored
+  // value only while they are unchanged, so the secret must then be entered again.
+  const changedBindings = (f: FieldSpec) =>
+    (f.boundTo ?? []).filter((n) => String(values[n] ?? "").trim() !== String(initial[n] ?? "").trim());
+  const labelOf = (n: string) => selected?.fields.find((x) => x.name === n)?.label ?? n;
 
   const chooseKind = (k: string) => {
     setKind(k);
@@ -224,8 +236,15 @@ export function AttachModal({
       const raw = values[f.name];
       if (f.type === "boolean") { payload[f.name] = !!raw; continue; }
       const s = String(raw ?? "").trim();
+      if (f.secret && s === "" && cleared[f.name]) { payload[f.name] = ""; continue; }
       if (s === "") {
-        if (f.required) { setErr(`${f.label} is required`); return; }
+        // A stored secret left blank is kept as it is: the server fills it back in — unless a field
+        // it is bound to changed.
+        if (f.secret && stored.has(f.name) && changedBindings(f).length > 0) {
+          setErr(`${f.label} must be entered again because ${changedBindings(f).map(labelOf).join(", ")} changed`);
+          return;
+        }
+        if (f.required && !(f.secret && stored.has(f.name))) { setErr(`${f.label} is required`); return; }
         continue;
       }
       if (f.type === "number") {
@@ -263,6 +282,7 @@ export function AttachModal({
         )}
         {selected?.kind === "file" && !existing && (
           <FileUpload
+            issue={issue}
             onUploaded={(p) => {
               setErr(null);
               setValues((prev) => ({ ...prev, store: p.store, key: p.key, name: p.name, mime: p.mime, size: String(p.size) }));
@@ -279,6 +299,26 @@ export function AttachModal({
               <MarkdownField value={String(values[f.name] ?? "")} placeholder={f.placeholder ?? ""} help={f.help} issue={issue} onChange={(v) => setField(f.name, v)} />
             ) : f.type === "text" ? (
               <AutoTextarea value={String(values[f.name] ?? "")} placeholder={f.placeholder ?? ""} onChange={(e) => setField(f.name, e.target.value)} />
+            ) : f.secret ? (
+              <>
+                <input type="password" autoComplete="off" value={String(values[f.name] ?? "")} disabled={!!cleared[f.name]}
+                  placeholder={!stored.has(f.name) ? (f.placeholder ?? "")
+                    : changedBindings(f).length > 0 ? `enter it again: ${changedBindings(f).map(labelOf).join(", ")} changed`
+                    : "stored — leave blank to keep the existing value"}
+                  onChange={(e) => setField(f.name, e.target.value)} />
+                {stored.has(f.name) && (
+                  <label className="muted small">
+                    <input type="checkbox" checked={!!cleared[f.name]} onChange={(e) => setCleared((prev) => ({ ...prev, [f.name]: e.target.checked }))} />
+                    {" "}remove the stored value
+                  </label>
+                )}
+                {stored.has(f.name) && (f.boundTo ?? []).length > 0 && (
+                  <div className="muted small">
+                    The stored value is kept only while {(f.boundTo ?? []).map(labelOf).join(" and ")} stay
+                    unchanged; changing {(f.boundTo ?? []).length > 1 ? "either" : "it"} needs it entered again.
+                  </div>
+                )}
+              </>
             ) : (
               <input type={f.type === "number" ? "number" : "text"} value={String(values[f.name] ?? "")} placeholder={f.placeholder ?? ""} onChange={(e) => setField(f.name, e.target.value)} />
             )}

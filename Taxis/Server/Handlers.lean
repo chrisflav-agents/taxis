@@ -9,6 +9,7 @@ import Taxis.Repo
 import Taxis.Plugins
 import Taxis.Crypto
 import Taxis.Checks.Engine
+import Taxis.Server.Checks
 import Taxis.Import
 
 /-!
@@ -153,21 +154,33 @@ private def dropKeys (keys : List String) : Json → Json
     list view that asks for a summary transfers a small fraction of the bytes. -/
 private def summaryDroppedFields : List String := ["description", "goal"]
 
+/-- The default and largest page `GET /issues` answers. A client after more pages through with
+    `offset`; a full page says where the next one starts in `X-Next-Offset`. -/
+def issueListMaxLimit : Nat := 1000
+
+/-- `resp` with `X-Next-Offset` set when it answered a full page of `limit` rows from `offset`, so a
+    client can tell a page cut short by the cap from the end of the list. -/
+private def withNextOffset (resp : ApiResponse) (rows offset limit : Nat) : ApiResponse :=
+  if limit > 0 && rows ≥ limit then
+    { resp with headers := resp.headers.push ("X-Next-Offset", toString (offset + rows)) }
+  else resp
+
 def listIssuesH (ctx : AppContext) (req : Req) : ApiM ApiResponse := do
   let state := (req.query "state").bind IssueState.ofString?
   let labelId := (req.query "label").bind (·.toInt?) |>.map (fun n => (⟨Int64.ofInt n⟩ : LabelId))
   let q := req.query "q"
   let assignee := (req.query "assignee").bind (·.toInt?) |>.map (fun n => (⟨Int64.ofInt n⟩ : ActorId))
   let parent := (req.query "parent").bind (·.toInt?) |>.map (fun n => (⟨Int64.ofInt n⟩ : IssueId))
-  let limit := (req.query "limit").bind (·.toNat?)
+  let limit := min issueListMaxLimit ((req.query "limit").bind (·.toNat?) |>.getD issueListMaxLimit)
   let offset := (req.query "offset").bind (·.toNat?) |>.getD 0
   -- Filtered in SQL, before `limit`/`offset` apply, so a page is short only at the end.
   let visible ← ctx.readM (fun db =>
-    Db.listIssues db (req.actor.map (·.groups)) state labelId q assignee parent limit offset)
-  if req.query "summary" == some "1" then
-    ok (Json.arr (visible.map (fun i => dropKeys summaryDroppedFields (toJson i))))
-  else
-    ok (toJson visible)
+    Db.listIssues db (req.actor.map (·.groups)) state labelId q assignee parent (some limit) offset)
+  let resp ← if req.query "summary" == some "1" then
+      ok (Json.arr (visible.map (fun i => dropKeys summaryDroppedFields (toJson i))))
+    else
+      ok (toJson visible)
+  pure (withNextOffset resp visible.size offset limit)
 
 /-- One page of the issue list.
 
@@ -206,6 +219,11 @@ def issuePageH (ctx : AppContext) (req : Req) : ApiM ApiResponse := do
     more". -/
 private def indexSearchLimit : Nat := 50
 private def indexSearchMaxLimit : Nat := 200
+/-- The most an unfiltered read of the index answers at once; a client walking the whole tracker
+    pages with `offset` (`X-Next-Offset` says where the next page starts). -/
+private def indexMaxLimit : Nat := 5000
+/-- The most ids one `?ids=` may name. -/
+private def indexIdsLimit : Nat := 1000
 
 /-- The lightweight issue index: what it takes to *name* an issue (`id`, `title`, `parent`), for
     the breadcrumb trails, the pickers and the `#123` references that need nothing else.
@@ -219,14 +237,20 @@ def issueIndexH (ctx : AppContext) (req : Req) : ApiM ApiResponse := do
     ((s.splitOn ",").filterMap (fun p => p.trimAscii.toString.toInt?)).toArray.map
       (fun n => (⟨Int64.ofInt n⟩ : IssueId))
   let q := (req.query "q").filter (!·.trimAscii.isEmpty)
-  -- A search is capped whether or not the caller thought to ask for a cap; an unfiltered read is
-  -- not, because that is a client walking the tracker deliberately rather than drawing a page.
+  if let some is := ids then
+    if is.size > indexIdsLimit then
+      fail (.badRequest s!"too many ids: {is.size} (at most {indexIdsLimit} per request)")
+  -- A search is capped tightly whether or not the caller thought to ask for a cap; an unfiltered
+  -- read more loosely, because that is a client walking the tracker deliberately rather than
+  -- drawing a page — but in pages, rather than all of it in one response.
   let limit := match (req.query "limit").bind (·.toNat?), q with
-    | some n, _ => some (min indexSearchMaxLimit n)
-    | none, some _ => some indexSearchLimit
-    | none, none => none
-  let entries ← ctx.readM (Db.listIssueIndex · (req.actor.map (·.groups)) ids q limit)
-  ok (toJson entries)
+    | some n, some _ => min indexSearchMaxLimit n
+    | none, some _ => indexSearchLimit
+    | some n, none => min indexMaxLimit n
+    | none, none => indexMaxLimit
+  let offset := (req.query "offset").bind (·.toNat?) |>.getD 0
+  let entries ← ctx.readM (Db.listIssueIndex · (req.actor.map (·.groups)) ids q (some limit) offset)
+  pure (withNextOffset (← ok (toJson entries)) entries.size offset limit)
 
 /-- A repository reference as a client needs it: which forge, and which repository on it.
 
@@ -329,10 +353,11 @@ def createIssueH (ctx : AppContext) (req : Req) : ApiM ApiResponse := do
   let creatorId := req.actor.map (·.id)
   created (toJson (← ctx.dbM (Db.createIssue · input creatorId)))
 
-/-- Enrich an artifact with its plugin-defined display (label + optional link). -/
-def toArtifactView (a : Artifact) : IO ArtifactView := do
+/-- Enrich an artifact attached to issue `issueId` with its plugin-defined display (label + optional
+    link). `db` is only read from. -/
+def toArtifactView (db : Db.Conn) (issueId : IssueId) (a : Artifact) : IO ArtifactView := do
   let display ← match ← Plugins.artifactHandler? a.kind with
-    | some h => h.render a.payload
+    | some h => h.renderOn db issueId a.payload
     | none => pure { label := a.payload.compress }
   pure { id := a.id, kind := a.kind, payload := a.payload, display }
 
@@ -352,7 +377,7 @@ private def loadDetail (db : Db.Conn) (id : IssueId) (actor : Option Actor) : IO
     let actorId := actor.map (·.id)
     let assignedActors ← issue.assignees.filterMapM (Db.getActor db ·)
     let issueLabels ← issue.labels.filterMapM (Db.getLabel db ·)
-    let attachedArtifacts ← (← Db.issueArtifacts db id).mapM toArtifactView
+    let attachedArtifacts ← (← Db.issueArtifacts db id).mapM (toArtifactView db id)
     let attachedChecks ← Db.issueChecks db id
     let comments ← Db.issueComments db id
     let events ← Db.issueEvents db id
@@ -368,8 +393,11 @@ private def loadDetail (db : Db.Conn) (id : IssueId) (actor : Option Actor) : IO
 def getIssueH (ctx : AppContext) (id : Int64) (actor : Option Actor) : ApiM ApiResponse := do
   match ← ctx.readM (loadDetail · ⟨id⟩ actor) with
   -- The embedded assignees are reduced like `/actors` is: an anonymous reader gets names, not emails.
-  | some d => ok ((toJson d).setObjVal! "assignedActors"
-      (Json.arr (d.assignedActors.map (Actor.viewFor actor))))
+  -- Checks show no credentials (`Plugins.checkView`).
+  | some d =>
+    let checks ← liftIO (d.attachedChecks.mapM Plugins.checkView)
+    ok ((toJson d).setObjVal! "assignedActors"
+      (Json.arr (d.assignedActors.map (Actor.viewFor actor))) |>.setObjVal! "attachedChecks" (Json.arr checks))
   | none => fail (.notFound s!"issue {id} not found")
 
 /-- The containment path above an issue, root first, excluding the issue itself.
@@ -433,21 +461,25 @@ def listEventsH (ctx : AppContext) (id : Int64) (actor : Option Actor) : ApiM Ap
 def createArtifactH (ctx : AppContext) (issueId : Int64) (req : Req) : ApiM ApiResponse := do
   ensureIssueVisible ctx ⟨issueId⟩ req.actor
   let input ← parseBody ArtifactInput req.body
-  let label ← match ← liftIO (Plugins.artifactHandler? input.kind) with
+  let (h, label) ← match ← liftIO (Plugins.artifactHandler? input.kind) with
     | none => fail (.unprocessable s!"unknown artifact kind '{input.kind}'")
     | some h => match ← liftIO (h.validate input.payload) with
       | .error e => fail (.unprocessable s!"invalid {input.kind} payload: {e}")
-      | .ok _ => pure (← liftIO (h.render input.payload)).label
+      | .ok _ => pure (h, (← liftIO (h.render input.payload)).label)
   let actorId := req.actor.map (·.id)
   match ← ctx.dbM (fun db => do
       match ← Db.getIssue db ⟨issueId⟩ with
       | none => pure none
       | some _ =>
-        let a ← Db.createArtifact db ⟨issueId⟩ input
-        Db.recordEvent db ⟨issueId⟩ actorId "artifact_added"
-          (Json.mkObj [("kind", input.kind), ("label", label)])
-        pure (some a)) with
-  | some a => created (toJson (← liftIO (toArtifactView a)))
+        match ← h.claim db ⟨issueId⟩ req.actor input.payload with
+        | .error e => pure (some (Except.error e))
+        | .ok () =>
+          let a ← Db.createArtifact db ⟨issueId⟩ input
+          Db.recordEvent db ⟨issueId⟩ actorId "artifact_added"
+            (Json.mkObj [("kind", input.kind), ("label", label)])
+          pure (some (Except.ok a))) with
+  | some (.ok a) => created (toJson (← ctx.readM (toArtifactView · ⟨issueId⟩ a)))
+  | some (.error e) => fail (.unprocessable s!"invalid {input.kind} payload: {e}")
   | none => fail (.notFound s!"issue {issueId} not found")
 
 /-- Edit an attached artifact's payload. The kind stays as it is (see `Db.updateArtifactPayload`),
@@ -464,22 +496,26 @@ def updateArtifactH (ctx : AppContext) (id : Int64) (req : Req) : ApiM ApiRespon
         fail (.unprocessable s!"an artifact's kind cannot be changed (it is '{art.kind}'); remove it and attach a new one")
     | none => pure ()
     let payload := (body.getObjVal? "payload").toOption.getD .null
-    let label ← match ← liftIO (Plugins.artifactHandler? art.kind) with
+    let (h, label) ← match ← liftIO (Plugins.artifactHandler? art.kind) with
       | none => fail (.unprocessable s!"unknown artifact kind '{art.kind}'")
       | some h => match ← liftIO (h.validate payload) with
         | .error e => fail (.unprocessable s!"invalid {art.kind} payload: {e}")
-        | .ok _ => pure (← liftIO (h.render payload)).label
+        | .ok _ => pure (h, (← liftIO (h.render payload)).label)
     let actorId := req.actor.map (·.id)
     match ← ctx.dbM (fun db => do
         match ← Db.artifactIssue db ⟨id⟩ with
         | none => pure none
         | some issueId =>
-          let updated ← Db.updateArtifactPayload db ⟨id⟩ payload
-          if updated then
-            Db.recordEvent db issueId actorId "artifact_updated"
-              (Json.mkObj [("kind", art.kind), ("label", label)])
-          pure (some updated)) with
-    | some true => ok (toJson (← liftIO (toArtifactView { art with payload })))
+          match ← h.claim db issueId req.actor payload with
+          | .error e => pure (some (Except.error e))
+          | .ok () =>
+            let updated ← Db.updateArtifactPayload db ⟨id⟩ payload
+            if updated then
+              Db.recordEvent db issueId actorId "artifact_updated"
+                (Json.mkObj [("kind", art.kind), ("label", label)])
+            pure (some (Except.ok (updated, issueId)))) with
+    | some (.ok (true, issueId)) => ok (toJson (← ctx.readM (toArtifactView · issueId { art with payload })))
+    | some (.error e) => fail (.unprocessable s!"invalid {art.kind} payload: {e}")
     | _ => fail (.notFound s!"artifact {id} not found")
 
 def deleteArtifactH (ctx : AppContext) (id : Int64) (req : Req) : ApiM ApiResponse := do
@@ -498,10 +534,13 @@ def deleteArtifactH (ctx : AppContext) (id : Int64) (req : Req) : ApiM ApiRespon
 
 /-! ## Checks -/
 
+/-- A check as a response carries it: without the values of its secret config fields. -/
+private def checkJson (c : Check) : ApiM Json := liftIO (Plugins.checkView c)
+
 /-- The checks on an issue. Only for a visible issue, as with its history. -/
 def listChecksH (ctx : AppContext) (issueId : Int64) (actor : Option Actor) : ApiM ApiResponse := do
   match ← ctx.readM (readIfVisible · ⟨issueId⟩ actor (Db.issueChecks · ⟨issueId⟩)) with
-  | some checks => ok (toJson checks)
+  | some checks => ok (Json.arr (← checks.mapM checkJson))
   | none => fail (.notFound s!"issue {issueId} not found")
 
 def createCheckH (ctx : AppContext) (issueId : Int64) (req : Req) : ApiM ApiResponse := do
@@ -520,11 +559,14 @@ def createCheckH (ctx : AppContext) (issueId : Int64) (req : Req) : ApiM ApiResp
         let c ← Db.createCheck db ⟨issueId⟩ input
         Db.recordEvent db ⟨issueId⟩ actorId "check_added" (Json.mkObj [("kind", input.kind)])
         pure (some c)) with
-  | some c => created (toJson c)
+  | some c => created (← checkJson c)
   | none => fail (.notFound s!"issue {issueId} not found")
 
 /-- Edit an attached check's config. As with artifacts the kind is fixed; the check goes back to
-    `pending` because its stored result described the config it had before. -/
+    `pending` because its stored result described the config it had before. A secret field the
+    edit leaves out keeps its stored value (`Plugins.mergeSecretConfig`): the client was never
+    sent it, so it cannot send it back — unless the edit changes a field the secret is bound to
+    (e.g. the URL it is sent to), which needs the secret again. -/
 def updateCheckH (ctx : AppContext) (id : Int64) (req : Req) : ApiM ApiResponse := do
   ensureAttachedVisible ctx (Db.checkIssue · ⟨id⟩) req.actor s!"check {id}"
   match ← ctx.dbM (Db.getCheck · ⟨id⟩) with
@@ -535,12 +577,16 @@ def updateCheckH (ctx : AppContext) (id : Int64) (req : Req) : ApiM ApiResponse 
     | some k => if k != chk.kind then
         fail (.unprocessable s!"a check's kind cannot be changed (it is '{chk.kind}'); remove it and add a new one")
     | none => pure ()
-    let config := (body.getObjVal? "config").toOption.getD .null
-    match ← liftIO (Plugins.checkHandler? chk.kind) with
+    let incoming := (body.getObjVal? "config").toOption.getD .null
+    let config ← match ← liftIO (Plugins.checkHandler? chk.kind) with
     | none => fail (.unprocessable s!"unknown check kind '{chk.kind}'")
-    | some h => match h.validateConfig config with
+    | some h =>
+      let config ← match Plugins.mergeSecretConfig h chk.config incoming with
+        | Except.ok c => pure c
+        | Except.error e => fail (.unprocessable s!"invalid {chk.kind} config: {e}")
+      match h.validateConfig config with
       | .error e => fail (.unprocessable s!"invalid {chk.kind} config: {e}")
-      | .ok _ => pure ()
+      | .ok _ => pure config
     let actorId := req.actor.map (·.id)
     match ← ctx.dbM (fun db => do
         match ← Db.checkIssue db ⟨id⟩ with
@@ -551,7 +597,7 @@ def updateCheckH (ctx : AppContext) (id : Int64) (req : Req) : ApiM ApiResponse 
             Db.recordEvent db issueId actorId "check_updated" (Json.mkObj [("kind", chk.kind)])
           pure (some updated)) with
     | some true => match ← ctx.dbM (Db.getCheck · ⟨id⟩) with
-      | some c => ok (toJson c)
+      | some c => ok (← checkJson c)
       | none => fail (.notFound s!"check {id} not found")
     | _ => fail (.notFound s!"check {id} not found")
 
@@ -569,14 +615,19 @@ def deleteCheckH (ctx : AppContext) (id : Int64) (req : Req) : ApiM ApiResponse 
   | some true => ok (Json.mkObj [("deleted", true)])
   | _ => fail (.notFound s!"check {id} not found")
 
-/-- Evaluate a check now and return its updated state. -/
+/-- Evaluate a check now and return its updated state. The evaluation runs outside the write
+    mutex (`Server.runCheck`), so a slow endpoint holds up this request and no other. -/
 def runCheckH (ctx : AppContext) (id : Int64) (actor : Option Actor) : ApiM ApiResponse := do
   ensureAttachedVisible ctx (Db.checkIssue · ⟨id⟩) actor s!"check {id}"
-  match ← ctx.dbM (Checks.runCheck · ⟨id⟩) with
-  | some c => ok (toJson c)
+  match ← liftIO (runCheck ctx ⟨id⟩) with
+  | some c => ok (← checkJson c)
   | none => fail (.notFound s!"check {id} not found")
 
 /-! ## Graph -/
+
+/-- The most nodes `GET /graph` answers: the most recently updated visible issues, with
+    `truncated: true` when there were more. -/
+def graphNodeLimit : Nat := 20000
 
 /-- Every visible issue as a graph node, with both edge relations carried on the nodes themselves.
 
@@ -588,8 +639,10 @@ def runCheckH (ctx : AppContext) (id : Int64) (actor : Option Actor) : ApiM ApiR
     The separate edge list is gone with it: `dependencies` on a node says the same thing, and
     saying it twice is bytes on a payload whose whole problem was its size. -/
 def graphH (ctx : AppContext) (actor : Option Actor) : ApiM ApiResponse := do
-  let nodes ← ctx.readM (Db.graphNodes · (actor.map (·.groups)))
-  ok (Json.mkObj [("nodes", toJson nodes)])
+  -- One more than is drawn, to say whether there was more.
+  let nodes ← ctx.readM (Db.graphNodes · (actor.map (·.groups)) (some (graphNodeLimit + 1)))
+  let truncated := nodes.size > graphNodeLimit
+  ok (Json.mkObj [("nodes", toJson (nodes.extract 0 graphNodeLimit)), ("truncated", Json.bool truncated)])
 
 /-! ## Repository graph -/
 
@@ -613,8 +666,10 @@ def repoGraphH (ctx : AppContext) (req : Req) : ApiM ApiResponse := do
   ok graph.toJson
 
 /-- Drop the cached dependency resolutions, so the next graph build re-reads every manifest.
-    Needed because the graph is derived from files that change outside the tracker. -/
-def repoGraphRefreshH : ApiM ApiResponse := do
+    Needed because the graph is derived from files that change outside the tracker. Admin-only:
+    every manifest is then fetched again from the forges, for everyone. -/
+def repoGraphRefreshH (req : Req) : ApiM ApiResponse := do
+  unless (req.actor.map (·.admin) |>.getD false) do fail (.forbidden "admin privileges required")
   liftIO Repo.clearCache
   ok (Json.mkObj [("refreshed", true)])
 
@@ -783,6 +838,9 @@ def unsubscribeH (ctx : AppContext) (issueId : Int64) (req : Req) : ApiM ApiResp
     ctx.dbM (fun db => Db.removeParticipant db ⟨issueId⟩ a.id)
     ok (Json.mkObj [("participating", Json.bool false)])
 
+/-- The default and largest page of `GET /me/notifications`. -/
+def notificationMaxLimit : Nat := 500
+
 def listNotificationsH (ctx : AppContext) (req : Req) : ApiM ApiResponse := do
   match req.actor with
   | none => fail (.unauthorized "authentication required")
@@ -796,11 +854,13 @@ def listNotificationsH (ctx : AppContext) (req : Req) : ApiM ApiResponse := do
     let labelId := (req.query "label").bind (·.toInt?) |>.map (fun n => (⟨Int64.ofInt n⟩ : LabelId))
     let q := req.query "q"
     let sortAsc := req.query "sort" == some "created_asc"
-    let limit := (req.query "limit").bind (·.toNat?)
+    let limit := min notificationMaxLimit
+      ((req.query "limit").bind (·.toNat?) |>.getD notificationMaxLimit)
     let offset := (req.query "offset").bind (·.toNat?) |>.getD 0
-    ok (toJson (← ctx.readM (fun db =>
+    let rows ← ctx.readM (fun db =>
       Db.listNotifications db a.id (some a.groups) readFilter kind doneFilter parentId labelId q
-        sortAsc limit offset)))
+        sortAsc (some limit) offset)
+    pure (withNextOffset (← ok (toJson rows)) rows.size offset limit)
 
 def unreadNotificationCountH (ctx : AppContext) (req : Req) : ApiM ApiResponse := do
   match req.actor with
@@ -932,13 +992,18 @@ def listFileStoresH : ApiM ApiResponse := do
 /-- Mint a presigned upload URL in store `name`. The server chooses the object key — the minting
     actor's id, a random token, and the sanitised filename, under `uploads/` — so an upload can
     never overwrite an existing object and every object in the bucket names who minted its URL,
-    even if no artifact is ever attached. The mint is also logged. The response carries everything
-    the client needs: the URL to `PUT` the bytes to, the headers that must accompany them, and the
-    key to write into the `file` artifact after. -/
-def createUploadUrlH (name : String) (req : Req) : ApiM ApiResponse := do
+    even if no artifact is ever attached. The mint is also logged, and the key recorded
+    (`Db.recordFileUpload`): a `file` artifact may only name a key minted here. An optional
+    `issue` in the body binds the key to that issue straight away; without one it is bound to the
+    first issue its minter attaches it to. The response carries everything the client needs: the
+    URL to `PUT` the bytes to, the headers that must accompany them, and the key to write into the
+    `file` artifact after. -/
+def createUploadUrlH (ctx : AppContext) (name : String) (req : Req) : ApiM ApiResponse := do
   let some store ← liftIO (Plugins.fileStore? name)
     | fail (.notFound s!"no file store named '{name}' is configured")
   let body ← parseJsonBody req.body
+  let issueId : Option IssueId := (body.getObjValAs? Int64 "issue").toOption.map (⟨·⟩)
+  if let some i := issueId then ensureIssueVisible ctx i req.actor
   let filename := (body.getObjValAs? String "filename").toOption.getD ""
   if filename.isEmpty then fail (.badRequest "missing required field 'filename'")
   let contentType := (body.getObjValAs? String "contentType").toOption.getD "application/octet-stream"
@@ -954,6 +1019,7 @@ def createUploadUrlH (name : String) (req : Req) : ApiM ApiResponse := do
   match ← liftIO (store.uploadUrl key contentType) with
   | .error e => fail (.server s!"could not mint an upload URL: {e}")
   | .ok (url, headers) =>
+    ctx.dbM (Db.recordFileUpload · store.name key (req.actor.map (·.id)) issueId)
     liftIO <| IO.eprintln s!"[taxis] upload url minted by {actorTag} in store '{store.name}': {key}"
     ok (Json.mkObj [
       ("url", url), ("key", key), ("store", store.name),
@@ -1016,12 +1082,19 @@ private def mcpRunTool (h : ApiM ApiResponse) : ApiM (String × Bool) := do
   | .ok resp => pure (resp.body.pretty, false)
   | .error e => pure (e.message, true)
 
+/-- How many issues `taxis_list_issues` returns when the call names no `limit`. -/
+def mcpListIssuesLimit : Nat := 100
+
 /-- Dispatch one `tools/call` to the same handler the equivalent REST endpoint uses. -/
 def mcpCallTool (ctx : AppContext) (req : Req) (name : String) (args : Json) : ApiM (String × Bool) := do
   if mcpToolNeedsAuth name && req.actor.isNone then
     return ("authentication required", true)
   match name with
-  | "taxis_list_issues" => mcpRunTool (listIssuesH ctx (mcpSubReq req (query := mcpArgsAsQuery args)))
+  | "taxis_list_issues" =>
+    -- A smaller default page than the REST route's: the answer goes into a model's context.
+    let query := mcpArgsAsQuery args
+    let query := fun k => if k == "limit" then (query k).orElse (fun _ => some (toString mcpListIssuesLimit)) else query k
+    mcpRunTool (listIssuesH ctx (mcpSubReq req (query := query)))
   | "taxis_get_issue" =>
     match mcpArgId args with
     | some id => mcpRunTool (getIssueH ctx id req.actor)
@@ -1149,10 +1222,10 @@ def dispatch (ctx : AppContext) (req : Req) : ApiM ApiResponse := do
   | .get, ["openapi.json"] => ok OpenApi.spec
   | .get, ["plugins"] => pluginsH
   | .get, ["filestores"] => listFileStoresH
-  | .post, ["filestores", name, "upload-url"] => createUploadUrlH name req
+  | .post, ["filestores", name, "upload-url"] => createUploadUrlH ctx name req
   | .get, ["graph"] => graphH ctx req.actor
   | .get, ["repo-graph"] => repoGraphH ctx req
-  | .post, ["repo-graph", "refresh"] => repoGraphRefreshH
+  | .post, ["repo-graph", "refresh"] => repoGraphRefreshH req
 
   | .get, ["me"] => meH req
   | .get, ["session"] => sessionH ctx req

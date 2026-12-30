@@ -71,7 +71,10 @@ export interface Artifact {
 export interface Check {
   id: number;
   kind: string;
+  /** The config without its secret fields (credentials are never sent back out). */
   config: unknown;
+  /** Names of the secret config fields that hold a stored value. */
+  configSecrets?: string[];
   status: CheckStatus;
   detail: string | null;
   lastRun: number | null;
@@ -273,6 +276,9 @@ export interface GraphNode {
 
 export interface GraphData {
   nodes: GraphNode[];
+  /** The server draws at most a fixed number of nodes (the most recently updated); true when
+   *  there were more. */
+  truncated?: boolean;
 }
 
 /** Who you are and how you could sign in — one answer to what the top bar needs, where `/me` and
@@ -300,6 +306,12 @@ export interface FieldSpec {
   required: boolean;
   placeholder: string | null;
   help: string | null;
+  /** A credential: the server never returns its value. Editing leaves it as stored unless a new
+   *  value is entered (or it is cleared). */
+  secret?: boolean;
+  /** For a secret field: the fields its stored value belongs with. Changing one of them means the
+   *  secret has to be entered again. */
+  boundTo?: string[];
 }
 
 export interface PluginKind {

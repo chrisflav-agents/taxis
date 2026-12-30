@@ -57,7 +57,11 @@ taxis is an extensible issue tracker built in Lean 4, with a REST API backend an
 - **Artifacts / Checks** — extensible, plugin-backed (see above). Built-in check kinds include
   `github-ci` and `json-endpoint` (fetch a JSON URL and assert a condition on a value at a path).
   The `json-endpoint` check can send an authentication header (`authValue`, optionally under a
-  custom `authHeader`) so it can reach a protected endpoint.
+  custom `authHeader`) so it can reach a protected endpoint. The credential is never returned by the
+  API: a check lists the credentials it holds in `configSecrets`, and an edit that leaves one out
+  keeps it as long as `url` and `authHeader` stay the same — an edit changing either must send the
+  credential again (send `""` to remove it). A request carrying the credential follows no
+  redirects.
 - **Context** — a `context` artifact holds free-form prose *beside* an issue rather than in it:
   what was already tried, where the flake actually lives, what the build environment needs. It is
   folded away in the rail behind its title and unfolds as rendered markdown/LaTeX, so it
@@ -187,6 +191,7 @@ shell or placed in a `.env` file in the working directory; the full order is env
 | `ISSUES_GOOGLE_CLIENT_SECRET` | `auth.google.clientSecret` | Deprecated: its client secret |
 | `ISSUES_GITHUB_CLIENT_ID` | `auth.github.clientId` | GitHub OAuth App client id; when set, mutations require auth |
 | `ISSUES_GITHUB_CLIENT_SECRET` | `auth.github.clientSecret` | GitHub OAuth App client secret |
+| `ISSUES_GITHUB_LINK_VERIFIED_EMAIL` | `auth.github.linkVerifiedEmail` | Link a GitHub sign-in to the existing actor with the same email (default `false`: refused) |
 | `ISSUES_GITHUB_TOKEN` | `github.token` | Token for GitHub API calls (import, CI checks) — unrelated to the OAuth App above |
 | `ISSUES_CHECK_INTERVAL` | `checkInterval` | Background check-sweep interval in seconds (`0` disables) |
 | `ISSUES_REPO_DEPS_TTL` | `repoDepsTtl` | How long resolved repository dependencies stay cached, in seconds (`0` disables caching) |
@@ -365,6 +370,11 @@ Login requests the `read:user user:email` scopes. If the account's primary email
 server falls back to `GET /user/emails` and uses the verified primary address from there instead —
 either way, sign-in needs *some* verified email on the GitHub account.
 
+A first GitHub sign-in whose email matches an actor that already exists (compared ignoring case) is
+refused unless `auth.github.linkVerifiedEmail = true` (`ISSUES_GITHUB_LINK_VERIFIED_EMAIL`), in
+which case it is linked to that actor — the same choice `linkVerifiedEmail` makes for an OpenID
+Connect provider.
+
 GitHub's OAuth is not OpenID Connect (it issues no ID token), so it stays a sign-in method of its
 own. An account that signs in with GitHub can link an OpenID Connect provider from the account
 menu, which is the way off GitHub sign-in should it be retired.
@@ -493,10 +503,13 @@ A store that cannot be built is reported on startup and skipped; the others stil
 `file` artifacts pointing at the missing one degrade to a plain label instead of a link.
 
 Direct browser uploads need a **CORS rule on the bucket** allowing `PUT` from the tracker's
-origin (with the `Content-Type` header); without one, the drop zone fails and the artifact form
-can still be filled in by hand to point at any object already in the bucket. Bots do the same via
-the API: `POST /api/filestores/primary/upload-url` with `{"filename": …, "contentType": …}`, `PUT`
-the bytes to the returned URL, then attach a `file` artifact with the returned key.
+origin (with the `Content-Type` header). Bots do the same via the API:
+`POST /api/filestores/primary/upload-url` with `{"filename": …, "contentType": …, "issue": …}`,
+`PUT` the bytes to the returned URL, then attach a `file` artifact with the returned key.
+
+A `file` artifact can only name a key that endpoint issued. The key belongs to the issue named in
+the request (or, without one, to the first issue its uploader attaches it to), an artifact may only
+name it on that issue, and a download link is only signed for it there.
 
 Anyone who can see an issue can follow its file links while they last; the object keys carry a
 random component, so links can't be guessed, but a bucket should still not be publicly readable.

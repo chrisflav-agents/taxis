@@ -15,9 +15,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+# Read-only by default. Only the publishing job below is granted `packages: write`, and that job
+# never runs for a pull request.
 permissions:
   contents: read
-  packages: write
 
 # Superseded runs are worth nothing and this build is long.
 concurrency:
@@ -25,34 +26,59 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  image:
+  # Pull requests: build the image to catch a broken Dockerfile, push nothing, and run with the
+  # workflow's read-only token.
+  validate:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          file: docker/Dockerfile
+          push: false
+          # Reads master's layer cache (see the `image` job); never writes one.
+          cache-from: type=gha
+
+  image:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # What lets the per-run GITHUB_TOKEN push to ghcr.io.
+      packages: write
 
     env:
       # Every step that differs between "validate this change" and "ship this change" keys
       # off this, so there is one place to look for what a pull request does differently.
+      # This job only runs outside pull requests, so it is always true here; it is kept so
+      # the steps below read the same as before.
       publish: ${{ github.event_name != 'pull_request' }}
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           # No later step talks to the repository; the registry login below uses its own token.
           persist-credentials: false
 
       # buildx, for the layer cache below — the classic builder cannot read type=gha.
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
       - if: env.publish == 'true'
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
-          # Not a configured secret: GitHub mints this per run, and `packages: write`
-          # above is what makes it able to push.
+          # Not a configured secret: GitHub mints this per run, and this job's
+          # `packages: write` is what makes it able to push.
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
@@ -64,7 +90,7 @@ jobs:
             type=sha,format=long,prefix=
 
       - id: build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           # Repository root, matching docker-compose.yaml's `build.context: ..` — every
           # COPY in the Dockerfile is written relative to the root, not to docker/.

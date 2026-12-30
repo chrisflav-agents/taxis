@@ -76,9 +76,30 @@ private def decode [FromJson α] (j : Json) : Except String α := FromJson.fromJ
 
 /-! ## Issues -/
 
+/-- How many issues `listIssues` asks for per request: the most the server answers in one page. -/
+def issuePageSize : Nat := 1000
+
+/-- A `GET` answering its JSON body and the `X-Next-Offset` the server sends with a full page of a
+    list: where the next page starts, `none` when this one was the last. -/
+private def getPage (cfg : Config) (path : String) (params : Array (String × String)) :
+    IO (Except String (Json × Option Nat)) := do
+  match ← Http.request "GET" (apiUrl cfg path ++ buildQuery params) (apiHeaders cfg)
+      (readHeaders := #["X-Next-Offset"]) with
+  | .error e => return .error e
+  | .ok resp =>
+    if resp.status < 200 || resp.status >= 300 then
+      return .error s!"HTTP {resp.status}: {Http.errorMessage resp.body}"
+    match Json.parse resp.body with
+    | .error e => return .error s!"invalid JSON response: {e}"
+    | .ok j => return .ok (j, (resp.header? "X-Next-Offset").bind (·.toNat?))
+
 /-- `GET /issues`, optionally filtered. `parent` keeps only the direct children of that issue,
-    `assignee` only the issues assigned to that actor. -/
-def listIssues (cfg : Config) (state : Option IssueState := none) (label : Option LabelId := none)
+    `assignee` only the issues assigned to that actor. Returns every matching issue from `offset`
+    on, or the first `limit` of them. The server answers at most `issuePageSize` issues per
+    request, so this reads page after page, following the `X-Next-Offset` each full page carries,
+    until it has them all (or `limit` of them): a `limit` above the server's page size is not cut
+    short. -/
+partial def listIssues (cfg : Config) (state : Option IssueState := none) (label : Option LabelId := none)
     (q : Option String := none) (limit : Option Nat := none) (offset : Option Nat := none)
     (parent : Option IssueId := none) (assignee : Option ActorId := none) :
     IO (Except String (Array Issue)) := do
@@ -88,11 +109,23 @@ def listIssues (cfg : Config) (state : Option IssueState := none) (label : Optio
   if let some q := q then params := params.push ("q", q)
   if let some p := parent then params := params.push ("parent", toString p.val)
   if let some a := assignee then params := params.push ("assignee", toString a.val)
-  if let some n := limit then params := params.push ("limit", toString n)
-  if let some n := offset then params := params.push ("offset", toString n)
-  match ← get cfg "/issues" params with
-  | .error e => return .error e
-  | .ok j => return decode j
+  let filters := params
+  let rec go (off : Nat) (want : Option Nat) (acc : Array Issue) : IO (Except String (Array Issue)) := do
+    if want == some 0 then return .ok acc
+    let lim := (want.map (min issuePageSize ·)).getD issuePageSize
+    match ← getPage cfg "/issues" (filters ++ #[("limit", toString lim), ("offset", toString off)]) with
+    | .error e => return .error e
+    | .ok (j, next) =>
+      match (decode j : Except String (Array Issue)) with
+      | .error e => return .error e
+      | .ok rows =>
+        let acc := acc ++ rows
+        match next with
+        | some n =>
+          if rows.isEmpty || n ≤ off then return .ok acc
+          go n (want.map (· - rows.size)) acc
+        | none => return .ok acc
+  go (offset.getD 0) limit #[]
 
 /-- `POST /issues`. -/
 def createIssue (cfg : Config) (input : IssueInput) : IO (Except String Issue) := do

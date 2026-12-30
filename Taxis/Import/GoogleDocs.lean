@@ -1,5 +1,6 @@
 import Taxis.Domain
 import Taxis.Http.Client
+import Taxis.Http.UrlPath
 
 /-!
 # Google Docs import ("by line")
@@ -24,6 +25,9 @@ def linesToIssues (text : String) : Array IssueInput := Id.run do
 
 /-- Export a Google Doc as plain text via the Drive API using an OAuth access token. -/
 def fetchGoogleDocText (docId accessToken : String) : IO (Except String String) := do
+  let docId ← match Http.urlSegment "document id" docId with
+    | .ok d => pure d
+    | .error e => return .error e
   let url := s!"https://www.googleapis.com/drive/v3/files/{docId}/export?mimeType=text/plain"
   match ← Http.request "GET" url #[("Authorization", s!"Bearer {accessToken}")] none with
   | .error e => return .error e

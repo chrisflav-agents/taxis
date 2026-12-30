@@ -15,7 +15,7 @@ the FTS5 extension.
 namespace Taxis.Db
 
 /-- The schema version this build expects. -/
-def schemaVersion : Int64 := 16
+def schemaVersion : Int64 := 17
 
 /-- The complete DDL, safe to run repeatedly. -/
 def schemaSql : String :=
@@ -139,6 +139,20 @@ def schemaSql : String :=
   );
   CREATE INDEX IF NOT EXISTS idx_artifacts_issue ON artifacts(issue_id);
 
+  -- Object keys this server handed out for uploads to a file store, who asked for each, and the
+  -- issue it belongs to once a `file` artifact claims it (or as soon as it is minted, when the
+  -- upload named its issue). A `file` artifact can only name a key recorded here, and only on its
+  -- own issue, and a download link is only signed for a key recorded against the artifact's issue.
+  CREATE TABLE IF NOT EXISTS file_uploads (
+    store TEXT NOT NULL,
+    object_key TEXT NOT NULL,
+    actor_id INTEGER REFERENCES actors(id) ON DELETE SET NULL,
+    issue_id INTEGER REFERENCES issues(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+    PRIMARY KEY (store, object_key)
+  );
+  CREATE INDEX IF NOT EXISTS idx_file_uploads_issue ON file_uploads(issue_id);
+
   CREATE TABLE IF NOT EXISTS checks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     issue_id INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
@@ -238,6 +252,12 @@ deriving SQLite.Row, Inhabited
     additions to databases created by an older schema version. -/
 def migrate (db : Conn) : IO Unit := do
   db.exec schemaSql
+  let previous := (← (← db query!"SELECT version FROM schema_version LIMIT 1" as VersionRow).toArray)[0]?
+  -- v17: sessions are stored under the digest of their token rather than the token itself. The
+  -- ones stored before cannot be converted into a form a browser's cookie would find, so they end:
+  -- everyone signs in once more.
+  if previous.any (·.version < 17) then
+    db.exec "DELETE FROM sessions"
   -- Later versions added columns to existing tables. `CREATE TABLE IF NOT EXISTS` won't add a
   -- column to an existing table, so ensure them here; each `ALTER` errors harmlessly if the
   -- column already exists.
@@ -281,6 +301,15 @@ def migrate (db : Conn) : IO Unit := do
     catch _ => pure ()
   try db.exec "CREATE INDEX IF NOT EXISTS idx_oidc_logins_created ON oidc_logins(created_at)"
     catch _ => pure ()
+  -- v17: file artifacts name only keys this server issued (`file_uploads`). The files attached
+  -- before that are recorded against the issue they are attached to, so they keep their links.
+  -- Once, on the upgrade: afterwards every `file` artifact names a key that is already recorded.
+  if previous.any (·.version < 17) then
+    try db.exec "INSERT OR IGNORE INTO file_uploads (store, object_key, issue_id)
+        SELECT json_extract(payload, '$.store'), json_extract(payload, '$.key'), issue_id
+        FROM artifacts WHERE kind = 'file'
+          AND json_extract(payload, '$.store') IS NOT NULL AND json_extract(payload, '$.key') IS NOT NULL
+        ORDER BY id" catch _ => pure ()
   let rows ← (← db query!"SELECT version FROM schema_version LIMIT 1" as VersionRow).toArray
   if rows.isEmpty then
     db exec!"INSERT INTO schema_version (version) VALUES ({schemaVersion})"

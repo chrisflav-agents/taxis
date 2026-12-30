@@ -193,6 +193,9 @@ export function GraphView() {
       </p>
 
       {error && <div className="panel error">{error}</div>}
+      {graphRes.data?.truncated && (
+        <div className="muted small">Showing the {issues.length} most recently updated issues only.</div>
+      )}
       {loading ? (
         <GraphPlaceholder />
       ) : nodes.length === 0 ? (

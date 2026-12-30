@@ -3,6 +3,7 @@ import Taxis.Config
 import Taxis.Oidc
 import Taxis.Http.Client
 import Std.Sync.Mutex
+import Std.Sync.Semaphore
 import Std.Data.HashMap
 
 /-!
@@ -61,6 +62,12 @@ structure AppContext where
   http : HttpJson := fun m u h b => Http.requestJson m u h b (Http.Limits.outbound u)
   /-- Discovery documents and key sets, by provider name. -/
   oidcCache : IO.Ref (Std.HashMap String OidcCacheEntry)
+  /-- Slots for check evaluations, which may make outgoing requests: at most
+      `maxConcurrentCheckRuns` run at the same time (see `Server.runCheck`). -/
+  checkRunSlots : Std.Semaphore
+
+/-- How many check evaluations may run at the same time. -/
+def maxConcurrentCheckRuns : Nat := 8
 
 namespace AppContext
 
@@ -106,7 +113,8 @@ def create (config : Config) : IO AppContext := do
     Std.Mutex.new reader
   let readCursor ← IO.mkRef 0
   let oidcCache ← IO.mkRef {}
-  pure { db, readers, readCursor, config, readGroupIds, oidcCache }
+  let checkRunSlots ← Std.Semaphore.new maxConcurrentCheckRuns
+  pure { db, readers, readCursor, config, readGroupIds, oidcCache, checkRunSlots }
 
 end AppContext
 

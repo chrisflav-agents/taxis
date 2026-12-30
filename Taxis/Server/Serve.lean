@@ -181,9 +181,20 @@ def serveStatic (ctx : AppContext) (segs : List String) (acceptEncoding : Option
     else
       Response.notFound.text s!"frontend not built (expected assets in {ctx.config.frontendDir})"
 
-instance : Handler AppHandler where
-  ResponseBody := Body.Full
-  onRequest h req := do
+/-- Headers every response carries, API and static files alike: content is never reinterpreted
+    as a type other than the one it is labelled with, and a page's address is not sent along to
+    other sites it links to. -/
+def securityHeaders : List (String × String) :=
+  [("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "same-origin")]
+
+/-- `r` with `securityHeaders` added. -/
+def withSecurityHeaders (r : Response α) : Response α :=
+  let headers := securityHeaders.foldl (init := r.line.headers) fun hs (k, v) =>
+    hs.insert (Header.Name.ofString! k) (Header.Value.ofString! v)
+  { r with line := { r.line with headers } }
+
+/-- Answer one request: the API, the API reference, or a file of the built frontend. -/
+def handleRequest (h : AppHandler) (req : Request Body.Stream) : ContextAsync (Response Body.Full) := do
     if h.ctx.config.verbose then
       let path := "/" ++ "/".intercalate (req.line.uri.path.toDecodedSegments.filter (· ≠ "")).toList
       IO.eprintln s!"[taxis] {req.line.method} {path}"
@@ -239,6 +250,10 @@ instance : Handler AppHandler where
         else if actor.isNone then (Response.withStatus .unauthorized).text "authentication required"
         else (Response.withStatus .forbidden).text "your account does not have access to this instance"
       | _ => serveStatic h.ctx segs (headerValue req "Accept-Encoding") (headerValue req "If-None-Match")
+
+instance : Handler AppHandler where
+  ResponseBody := Body.Full
+  onRequest h req := withSecurityHeaders <$> handleRequest h req
   onFailure _ err := do
     IO.eprintln s!"[issues] connection error: {err}"
 
@@ -246,12 +261,27 @@ instance : Handler AppHandler where
 partial def sweeperLoop (ctx : AppContext) : Async Unit := do
   let ms : Std.Time.Millisecond.Offset := ⟨Int.ofNat (ctx.config.checkIntervalSeconds * 1000)⟩
   Std.Async.sleep ms
-  let n ← (ctx.withDb Checks.sweep : IO Nat)
+  let n ← (sweepChecks ctx : IO Nat)
   IO.eprintln s!"[issues] check sweep evaluated {n} check(s)"
   sweeperLoop ctx
 
-/-- Start the HTTP server bound to the configured port on localhost, plus the check sweeper
-    if `checkIntervalSeconds > 0`. -/
+/-- How often expired sessions are removed, in seconds. -/
+def maintenanceIntervalSeconds : Nat := 3600
+
+/-- Housekeeping that runs whatever else is configured: remove the sessions that have expired, so
+    the table holds the live ones rather than every sign-in there ever was. -/
+def runMaintenance (ctx : AppContext) : IO Unit := do
+  try ctx.withDb Db.pruneSessions
+  catch e => IO.eprintln s!"[issues] removing expired sessions failed: {e}"
+
+/-- Background loop running `runMaintenance` at start and then every `maintenanceIntervalSeconds`. -/
+partial def maintenanceLoop (ctx : AppContext) : Async Unit := do
+  (runMaintenance ctx : IO Unit)
+  Std.Async.sleep ⟨Int.ofNat (maintenanceIntervalSeconds * 1000)⟩
+  maintenanceLoop ctx
+
+/-- Start the HTTP server bound to the configured port on localhost, plus the session maintenance
+    loop, and the check sweeper if `checkIntervalSeconds > 0`. -/
 def serve (ctx : AppContext) : Async Server := do
   let ipv4 := IPv4Addr.ofString ctx.config.host |>.getD (IPv4Addr.ofParts 127 0 0 1)
   let addr : SocketAddress := .v4 { addr := ipv4, port := ctx.config.port }
@@ -262,6 +292,7 @@ def serve (ctx : AppContext) : Async Server := do
   -- and trip `tooManyHeaders`.
   let httpConfig : Std.Http.Config := { maxHeaders := 256, maxHeaderBytes := 256 * 1024 }
   let server ← Std.Http.Server.serve addr (AppHandler.mk ctx) httpConfig
+  background (maintenanceLoop ctx)
   if ctx.config.checkIntervalSeconds > 0 then
     background (sweeperLoop ctx)
   return server

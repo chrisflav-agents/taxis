@@ -54,12 +54,14 @@ def urlEncode (s : String) : String := Id.run do
 
 /-- Build the `Set-Cookie` value establishing a session. -/
 def sessionCookie (token : String) (secure : Bool) : String :=
-  let base := s!"{sessionCookieName}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={sessionTtl}"
+  let base := s!"{sessionCookieName secure}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={sessionTtl}"
   if secure then base ++ "; Secure" else base
 
-/-- Build the `Set-Cookie` value clearing the session. -/
-def clearCookie : String :=
-  s!"{sessionCookieName}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
+/-- Build the `Set-Cookie` value clearing the session, with the name and attributes it was set
+    with (a `__Host-` cookie is only replaced by one that is `Secure` too). -/
+def clearCookie (secure : Bool) : String :=
+  let base := s!"{sessionCookieName secure}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
+  if secure then base ++ "; Secure" else base
 
 /-! ## GitHub OAuth -/
 
@@ -114,14 +116,26 @@ def githubLoginH (ctx : AppContext) : ApiM ApiResponse := do
     let secure := ctx.config.publicBaseUrl.startsWith "https"
     redirect s!"{githubAuthEndpoint}?{params}" (some (githubStateCookie state secure))
 
-/-- Upsert the actor for an authenticated GitHub identity, creating or linking as needed. -/
-private def upsertGithubActor (db : Db.Conn) (githubId email name : String) : IO Actor := do
+/-- The actor for an authenticated GitHub identity: the one already linked to it, else a new one.
+
+    An actor that already has the account's email address (compared ignoring case) is linked only
+    when `linkVerifiedEmail` (`auth.github.linkVerifiedEmail`) allows it. Otherwise the sign-in is
+    refused: the address belongs to someone who has not yet shown that this GitHub account is
+    theirs, and creating a second actor with the same address would split one person in two. -/
+def upsertGithubActor (db : Db.Conn) (githubId email name : String) (linkVerifiedEmail : Bool) :
+    IO (Except String Actor) := do
   match ← Db.getActorByGithubId db githubId with
-  | some a => pure a
+  | some a => pure (.ok a)
   | none =>
-    match ← Db.getActorByEmail db email with
-    | some a => Db.linkGithubId db a.id githubId; pure { a with githubId := some githubId }
-    | none => Db.createActor db { email, displayName := name, githubId := some githubId }
+    match ← Db.getActorByEmailIgnoringCase db email with
+    | some a =>
+      if linkVerifiedEmail then
+        Db.linkGithubId db a.id githubId
+        pure (.ok { a with githubId := some githubId })
+      else
+        pure (.error s!"an account with the address {email} already exists. Sign in the way you \
+          did before, or ask an administrator")
+    | none => .ok <$> Db.createActor db { email, displayName := name, githubId := some githubId }
 
 /-- Pick a usable address from `GET /user/emails`'s response: the verified primary address, or
     else the first verified one (`GET /user` should always have exactly one primary, but a
@@ -136,6 +150,14 @@ private def primaryVerifiedEmail (emailsJson : Json) : Option String :=
       let isVerified := (e.getObjValAs? Bool "verified").toOption.getD false
       if isVerified then email.map (·, primary) else none
     (verified.find? (·.2)).map Prod.fst <|> (verified[0]?.map Prod.fst)
+
+/-- Send a browser whose GitHub sign-in was refused back to the tracker with `message`, which the
+    sign-in buttons show (the `signInError` query parameter), instead of answering the callback
+    with a JSON error. Clears the sign-in's state cookie like a successful callback does. -/
+def signInRefused (message : String) (secure : Bool) : ApiResponse :=
+  { status := .found, body := Json.mkObj [],
+    headers := #[("Location", s!"/?signInError={urlEncode message}"),
+                 ("Set-Cookie", githubStateClearCookie secure)] }
 
 /-- Handle GitHub's redirect back: exchange the code, load the profile (falling back to the
     verified-emails list if the primary address isn't public), establish a session. -/
@@ -179,11 +201,18 @@ def githubCallbackH (ctx : AppContext) (req : Req) : ApiM ApiResponse := do
         | some e => pure e
         | none => fail (.unauthorized "GitHub account has no verified email")
   let actor ← ctx.dbM (fun db => do
-    let a ← upsertGithubActor db githubId email name
-    -- Bootstrap: configured admin emails are granted admin on login.
-    if ctx.config.adminEmails.contains a.email && !a.admin then
-      Db.setActorAdmin db a.id true
-    pure a)
+    match ← upsertGithubActor db githubId email name ctx.config.githubLinkVerifiedEmail with
+    | .error e => pure (Except.error e)
+    | .ok a =>
+      -- Bootstrap: configured admin emails are granted admin on login.
+      if ctx.config.isAdminEmail a.email && !a.admin then
+        Db.setActorAdmin db a.id true
+      pure (Except.ok a))
+  let actor ← match actor with
+    | .ok a => pure a
+    -- The browser is in the middle of a sign-in, so the refusal goes back to the tracker's own
+    -- page, which shows the message next to the sign-in buttons (`signInError`).
+    | .error e => return signInRefused e secure
   let token ← liftIO randomToken
   ctx.dbM (fun db => Db.createSession db token actor.id sessionTtl)
   pure { status := .found, body := Json.mkObj [],
@@ -231,10 +260,12 @@ def sessionH (ctx : AppContext) (req : Req) : ApiM ApiResponse := do
 
 /-- Destroy the current session. -/
 def logoutH (ctx : AppContext) (req : Req) : ApiM ApiResponse := do
-  match req.sessionToken with
+  let secure := ctx.config.secureCookies
+  match req.sessionToken secure with
   | some tok => ctx.dbM (Db.deleteSession · tok)
   | none => pure ()
-  pure { status := .ok, body := Json.mkObj [("ok", true)], headers := #[("Set-Cookie", clearCookie)] }
+  pure { status := .ok, body := Json.mkObj [("ok", true)],
+         headers := #[("Set-Cookie", clearCookie secure)] }
 
 /-- Body of a development login request. -/
 private structure DevLogin where
@@ -255,19 +286,21 @@ def devLoginH (ctx : AppContext) (req : Req) : ApiM ApiResponse := do
     let a ← match ← Db.getActorByEmail db input.email with
       | some a => pure a
       | none => Db.createActor db { email := input.email, displayName := input.displayName.getD input.email }
-    if ctx.config.adminEmails.contains a.email && !a.admin then
+    if ctx.config.isAdminEmail a.email && !a.admin then
       Db.setActorAdmin db a.id true
       pure { a with admin := true }
     else pure a)
   let token ← liftIO randomToken
   ctx.dbM (fun db => Db.createSession db token actor.id sessionTtl)
   let secure := ctx.config.publicBaseUrl.startsWith "https"
-  pure { status := .ok, body := Json.mkObj [("token", token), ("actor", toJson actor)],
+  -- The session travels in the cookie only: an `HttpOnly` cookie is out of reach of the page's
+  -- scripts, and a copy in the body would not be.
+  pure { status := .ok, body := Json.mkObj [("actor", toJson actor)],
          headers := #[("Set-Cookie", sessionCookie token secure)] }
 
 /-- Resolve the actor from a session cookie. -/
 private def resolveBySession (ctx : AppContext) (req : Req) : IO Req := do
-  match req.sessionToken with
+  match req.sessionToken ctx.config.secureCookies with
   | none => pure req
   -- On a reader: this runs before *every* request a browser makes, so putting it on the write
   -- connection meant the whole server took that lock several times per page load merely to find

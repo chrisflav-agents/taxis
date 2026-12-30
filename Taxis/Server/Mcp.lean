@@ -65,7 +65,7 @@ def mcpTools : Array Json := #[
     , ("label", intProp "Filter by label id.")
     , ("q", stringProp "Text search (LIKE) on title/description.")
     , ("assignee", intProp "Filter by assignee actor id.")
-    , ("limit", intProp "Max issues to return.")
+    , ("limit", intProp "Max issues to return (default 100, at most 1000).")
     , ("offset", intProp "Issues to skip (paging).") ],
   tool "taxis_get_issue"
     "Get one issue's full detail: the issue, its labels, assignees, comments, attached artifacts/checks, and activity events."
