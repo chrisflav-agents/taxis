@@ -57,7 +57,9 @@ taxis is an extensible issue tracker built in Lean 4, with a REST API backend an
 - **Artifacts / Checks** — extensible, plugin-backed (see above). Built-in check kinds include
   `github-ci` and `json-endpoint` (fetch a JSON URL and assert a condition on a value at a path).
   The `json-endpoint` check can send an authentication header (`authValue`, optionally under a
-  custom `authHeader`) so it can reach a protected endpoint.
+  custom `authHeader`) so it can reach a protected endpoint. The credential is never returned by the
+  API: a check lists the credentials it holds in `configSecrets`, and an edit that leaves one out
+  keeps it (send `""` to remove it).
 - **Context** — a `context` artifact holds free-form prose *beside* an issue rather than in it:
   what was already tried, where the flake actually lives, what the build environment needs. It is
   folded away in the rail behind its title and unfolds as rendered markdown/LaTeX, so it
@@ -493,10 +495,13 @@ A store that cannot be built is reported on startup and skipped; the others stil
 `file` artifacts pointing at the missing one degrade to a plain label instead of a link.
 
 Direct browser uploads need a **CORS rule on the bucket** allowing `PUT` from the tracker's
-origin (with the `Content-Type` header); without one, the drop zone fails and the artifact form
-can still be filled in by hand to point at any object already in the bucket. Bots do the same via
-the API: `POST /api/filestores/primary/upload-url` with `{"filename": …, "contentType": …}`, `PUT`
-the bytes to the returned URL, then attach a `file` artifact with the returned key.
+origin (with the `Content-Type` header). Bots do the same via the API:
+`POST /api/filestores/primary/upload-url` with `{"filename": …, "contentType": …, "issue": …}`,
+`PUT` the bytes to the returned URL, then attach a `file` artifact with the returned key.
+
+A `file` artifact can only name a key that endpoint issued. The key belongs to the issue named in
+the request (or, without one, to the first issue its uploader attaches it to), an artifact may only
+name it on that issue, and a download link is only signed for it there.
 
 Anyone who can see an issue can follow its file links while they last; the object keys carry a
 random component, so links can't be guessed, but a bucket should still not be publicly readable.
