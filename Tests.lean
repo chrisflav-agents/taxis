@@ -1,5 +1,6 @@
 import Taxis
 import Tests.Hardening
+import Tests.AddressGuard
 
 /-!
 # Test suite
@@ -2324,6 +2325,7 @@ def main : IO Unit := do
 
   IO.println "Hardening"
   for (name, ok) in ← Taxis.Tests.hardeningChecks do check name ok
+  for (name, ok) in ← Taxis.Tests.addressGuardChecks do check name ok
 
   IO.println "Static files"
   check "static: plain asset path served" (staticSegmentsSafe ["assets", "index-abc123.js"])

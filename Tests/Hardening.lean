@@ -708,7 +708,13 @@ def openApiChecks : List (String × Bool) :=
       ((((path "/repo-graph/refresh").getObjValD "post").getObjValD "responses").getObjVal? "403").isOk)]
 
 def hardeningChecks : IO (List (String × Bool)) := do
-  pure ((← checkRunChecks) ++ (← checkOrderingChecks) ++ (← checkCredentialChecks) ++ (← fileArtifactChecks) ++ (← emailCaseChecks) ++
+  -- The checks here fetch from servers on this machine, which checks only reach when it is listed.
+  let before ← currentConfig
+  setCurrentConfig { before with
+    checksAllowInternal := #[.range (Http.IpRange.parse? "127.0.0.1").get!] }
+  let checkRuns := (← checkRunChecks) ++ (← checkOrderingChecks) ++ (← checkCredentialChecks)
+  setCurrentConfig before
+  pure (checkRuns ++ (← fileArtifactChecks) ++ (← emailCaseChecks) ++
     (← githubLinkChecks) ++ (← sessionChecks) ++ (← jwksRefreshChecks) ++ (← jwksStaleChecks) ++
     (← sizeLimitChecks) ++ (← urlSegmentChecks) ++ (← headerChecks) ++ (← clientPagingChecks) ++ openApiChecks)
 
