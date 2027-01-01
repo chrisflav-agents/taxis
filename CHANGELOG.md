@@ -16,6 +16,15 @@ need action".
 
 ### Changed — may need action
 
+- **json checks: internal addresses are refused unless allowlisted; response bodies are no
+  longer shown.** A `json-endpoint` check resolves its host first and connects only to an address
+  it has checked — on every redirect too — refusing loopback, link-local, private, shared and
+  other non-global addresses (and their IPv4-mapped IPv6 forms). An endpoint that is meant to be
+  internal is allowed by listing its host or address range in the new `checks.allowInternal`
+  setting (`ISSUES_CHECKS_ALLOW_INTERNAL`), empty by default. These requests connect directly and
+  do not go through `HTTP_PROXY`/`HTTPS_PROXY`. The check detail now records the HTTP status,
+  content type, size, time taken and the outcome of the comparison — no longer the value found in
+  the response — and a failed fetch is reported with a short fixed message.
 - **Check credentials are no longer returned.** Responses carrying a check (`/issues/{id}/checks`,
   `/checks/{id}`, `/checks/{id}/run`, the issue detail's `attachedChecks`, the MCP issue tool) omit
   the values of secret config fields — the `json-endpoint` check's `authValue` — and list the
