@@ -1,3 +1,4 @@
+import Std.Net.Addr
 import Taxis.Json
 
 /-!
@@ -31,6 +32,9 @@ structure Response where
   status : Nat
   body : String
   headers : Array (String × String) := #[]
+  /-- Where a redirect answer points, as an absolute URL: read only when redirects are not
+      followed (`Limits.noRedirects`), for a caller that follows them itself. -/
+  redirectUrl : Option String := none
 deriving Repr
 
 /-- The value of response header `name` (ignoring case), if it was asked for and present. -/
@@ -69,7 +73,11 @@ structure Limits where
   /-- Do not follow redirects: a `3xx` answer is the response. For a request carrying a
       credential, which must only go to the host it was given for. -/
   noRedirects : Bool := false
-deriving Repr
+  /-- Connect to this address, whatever host the URL names, instead of resolving it: for a caller
+      that resolved and checked the address itself (`guardedRequest`). -/
+  connectTo : Option Std.Net.IPAddr := none
+  /-- Connect directly, ignoring `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`. -/
+  noProxy : Bool := false
 
 /-- Whether `url` is plain `http` to a loopback host: `localhost`, `127.0.0.1` or `[::1]`, with
     or without a port.
@@ -119,6 +127,8 @@ def curlConfig (method : String) (url : String) (headers : Array (String × Stri
   -- Each header asked for goes on a line of its own before the status code (`%header{…}`, curl
   -- 7.84 and later), empty when the response did not carry it.
   let headerOut := String.join (readHeaders.toList.map fun h => "\n%header{" ++ h ++ "}")
+  -- Where a redirect not followed points, on a line of its own after them.
+  let headerOut := if limits.noRedirects then headerOut ++ "\n%{redirect_url}" else headerOut
   let lines : Array String := #["silent", "show-error"]
   let lines := if limits.noRedirects then lines else lines.push "location"
   let lines := lines ++ #[
@@ -140,6 +150,13 @@ def curlConfig (method : String) (url : String) (headers : Array (String × Stri
   let lines := match limits.maxFilesize with
     | some n => lines.push s!"max-filesize = {curlQuote (toString n)}"
     | none => lines
+  -- `connect-to` with no host and port to match applies to every connection the request makes;
+  -- no port to connect to keeps the URL's.
+  let lines := match limits.connectTo with
+    | some (.v4 a) => lines.push s!"connect-to = {curlQuote s!"::{a}:"}"
+    | some (.v6 a) => lines.push s!"connect-to = {curlQuote s!"::[{a}]:"}"
+    | none => lines
+  let lines := if limits.noProxy then lines.push s!"noproxy = {curlQuote "*"}" else lines
   let lines := lines ++ headers.map fun (k, v) => s!"header = {curlQuote s!"{k}: {v}"}"
   let lines := match body with
     | some b => lines.push s!"data-raw = {curlQuote b}"
@@ -212,6 +229,9 @@ def request (method : String) (url : String)
   | none => return .error "malformed curl output"
   | some statusStr =>
     let rest := parts.dropLast
+    let (rest, redirectUrl) :=
+      if limits.noRedirects then (rest.dropLast, rest.getLast?.map (·.trimAscii.toString))
+      else (rest, none)
     if rest.length < readHeaders.size then return .error "malformed curl output"
     let bodyStr := "\n".intercalate (rest.take (rest.length - readHeaders.size))
     let values := rest.drop (rest.length - readHeaders.size)
@@ -219,7 +239,8 @@ def request (method : String) (url : String)
       let v := v.trimAscii.toString
       if v.isEmpty then none else some (h, v)
     match statusStr.trimAscii.toString.toNat? with
-    | some status => return .ok { status, body := bodyStr, headers := respHeaders.toArray }
+    | some status => return .ok { status, body := bodyStr, headers := respHeaders.toArray,
+                                  redirectUrl }
     | none => return .error s!"could not parse status: {statusStr}"
 
 /-- The message to show for a failed response: the server's own `{"error": "..."}` when the body

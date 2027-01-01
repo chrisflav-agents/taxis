@@ -35,6 +35,14 @@ trustedProxies = []
 # Log every incoming request to stderr (the same as passing --verbose).
 verbose = false
 
+[checks]
+# Hosts, IP addresses or ranges that checks may fetch from although they are not on the public
+# internet, e.g. ["status.internal", "10.20.0.0/16"]. Checks are otherwise refused loopback,
+# private, link-local and other internal addresses, whatever their host name resolves to. A listed
+# host is allowed whatever it resolves to; a listed range allows the addresses in it. Empty by
+# default.
+allowInternal = []
+
 [auth]
 # Emails granted admin the first time they sign in, to bootstrap the first administrator.
 adminEmails = []

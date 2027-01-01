@@ -1,12 +1,17 @@
 import Taxis.Plugins.Registry
-import Taxis.Http.Client
+import Taxis.Http.Guard
+import Taxis.Config
 
 /-!
 # JSON endpoint check plugin
 
 Built-in check kind `json-endpoint`: fetch a `.json` document from a configurable URL, navigate to
-a value by a dot-path, and evaluate a configurable comparison against it. The outcome and the
-actual value are reported in the check detail, which the frontend renders.
+a value by a dot-path, and evaluate a configurable comparison against it. The check detail, which
+the frontend renders, reports the response's status, content type, size and the time taken, and
+whether the comparison held — never anything of the response body, the value found included.
+
+The URL is fetched with `Http.guardedRequest`: only addresses on the public internet are connected
+to, on every redirect too, unless the host or address is listed in `checks.allowInternal`.
 
 Config fields:
 * `url` — the URL to `GET` (required); the response must be JSON.
@@ -62,7 +67,7 @@ private def applyOp (op actual expected : String) : Except String Bool :=
   | "truthy" => .ok (actual != "" && actual != "false" && actual != "0" && actual != "null")
   | "lt" | "le" | "gt" | "ge" =>
     match cmp? with
-    | none => .error s!"'{op}' needs integer operands (got '{actual}' and '{expected}')"
+    | none => .error s!"'{op}' needs integer operands"
     | some o => .ok (match op with
       | "lt" => o == .lt
       | "le" => o != .gt
@@ -74,30 +79,40 @@ private def validate (config : Json) : Except String Unit := do
   let _ ← config.getObjValAs? String "url"
   pure ()
 
+/-- What the detail says about a response: its status, content type (the media type alone, in the
+    characters one is written with), size and how long it took. -/
+private def describe (resp : Http.Response) (ms : Nat) : String :=
+  let mediaType := (resp.header? "content-type").map fun c =>
+    let t := ((c.splitOn ";").headD "").trimAscii.toString.toLower
+    (String.ofList (t.toList.filter fun ch => ch.isAlphanum || "/.+-_".contains ch)).take 80 |>.toString
+  let mediaType := (mediaType.filter (!·.isEmpty)).getD "no content type"
+  s!"HTTP {resp.status} · {mediaType} · {resp.body.utf8ByteSize} bytes · {ms} ms"
+
 /-- Fetch `url` and evaluate `op` against the value at `path` of the response. -/
 private def fetchAndCompare (url : String) (headers : Array (String × String)) (path op expected : String)
-    (limits : Http.Limits := Http.Limits.userUrl) : IO (CheckStatus × Option String) := do
-  match ← Http.requestJson "GET" url headers (limits := limits) with
-  | .error e =>
-    let note := if limits.noRedirects && e.startsWith "HTTP 3" then
-        " (redirects are not followed for a request that carries a credential)" else ""
-    return (.error, some s!"fetch failed: {e}{note}")
-  | .ok j =>
+    (limits : Http.Limits := Http.Limits.userUrl) (allow : Array Http.AllowEntry := #[]) :
+    IO (CheckStatus × Option String) := do
+  let start ← IO.monoMsNow
+  match ← Http.guardedRequest "GET" url headers limits allow (readHeaders := #["content-type"]) with
+  | .error e => return (.error, some s!"fetch failed: {e}")
+  | .ok resp =>
+    let info := describe resp ((← IO.monoMsNow) - start)
+    if resp.status < 200 || resp.status >= 300 then
+      let note := if limits.noRedirects && resp.status / 100 == 3 then
+          " (redirects are not followed for a request that carries a credential)" else ""
+      return (.error, some s!"fetch failed: {info}{note}")
+    let .ok j := Json.parse resp.body | return (.error, some s!"{info} — response is not JSON")
+    let loc := if path.trimAscii.isEmpty then "root" else s!"path '{path}'"
     match getPath j path with
     | none =>
-      let loc := if path.isEmpty then "root" else s!"path '{path}'"
-      if op == "exists" then return (.failing, some s!"{loc} not present")
-      else return (.error, some s!"{loc} not present in response")
+      if op == "exists" then return (.failing, some s!"{info} — {loc} not present")
+      else return (.error, some s!"{info} — {loc} not present in response")
     | some v =>
-      let actual := asStr v
-      match applyOp op actual expected with
-      | .error e => return (.error, some e)
-      | .ok true =>
-        let cond := if op == "exists" || op == "truthy" then op else s!"{op} {expected}"
-        return (.passing, some s!"{path} = {actual}  ({cond}) ✓")
-      | .ok false =>
-        let cond := if op == "exists" || op == "truthy" then op else s!"{op} {expected}"
-        return (.failing, some s!"{path} = {actual}  (expected {cond})")
+      let cond := if op == "exists" || op == "truthy" then op else s!"{op} {expected}"
+      match applyOp op (asStr v) expected with
+      | .error e => return (.error, some s!"{info} — {e}")
+      | .ok true => return (.passing, some s!"{info} — {loc}: {cond} ✓")
+      | .ok false => return (.failing, some s!"{info} — {loc}: expected {cond}")
 
 /-- Evaluate the `json-endpoint` check. -/
 def jsonEndpointEvaluate (_db : Db.Conn) (config : Json) (_issue : Issue) (_artifacts : Array Artifact) :
@@ -126,7 +141,8 @@ def jsonEndpointEvaluate (_db : Db.Conn) (config : Json) (_issue : Issue) (_arti
   -- A request carrying the credential follows no redirect, so the credential only ever goes to
   -- the URL it was configured for.
   let limits := { Http.Limits.userUrl with noRedirects := headers.size > baseHeaders.size }
-  let (status, detail) ← fetchAndCompare url headers path op expected limits
+  let (status, detail) ←
+    fetchAndCompare url headers path op expected limits (← currentConfig).checksAllowInternal
   return (status, hide detail)
 
 /-- Check: assert a condition on a value fetched from a JSON URL. -/

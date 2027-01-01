@@ -1,6 +1,7 @@
 import Taxis.Toml
 import Std.Data.HashMap
 import Taxis.Http.ClientAddr
+import Taxis.Http.Guard
 
 /-!
 # Runtime configuration
@@ -116,6 +117,11 @@ structure Config where
       proxy that leaves every request looking like it came from the proxy, so limits that count
       per client (starting a sign-in) count all of them together. See `Http.clientAddr`. -/
   trustedProxies : Array Http.IpRange := #[]
+  /-- Hosts and address ranges a check may fetch from although they are not on the public
+      internet — loopback, private networks, link-local and the like, which checks are otherwise
+      refused (`Http.guardedRequest`). For status endpoints that are meant to be internal. Empty
+      by default. -/
+  checksAllowInternal : Array Http.AllowEntry := #[]
   /-- Log every incoming request to stderr (enabled with `--verbose`). -/
   verbose : Bool := false
 deriving Inhabited
@@ -444,7 +450,7 @@ private def Sources.oidc (s : Sources) : IO (Array OidcProvider) := do
 /-- Every setting the configuration file understands, as a dotted path. -/
 private def knownKeys : List (List String) :=
   [["port"], ["host"], ["db"], ["frontendDir"], ["baseUrl"], ["verbose"], ["trustedProxies"],
-   ["checkInterval"], ["repoDepsTtl"], ["filestores"],
+   ["checkInterval"], ["checks", "allowInternal"], ["repoDepsTtl"], ["filestores"],
    ["auth", "password"], ["auth", "adminEmails"], ["auth", "devLogin"],
    ["auth", "private"], ["auth", "readGroups"],
    ["auth", "google", "clientId"], ["auth", "google", "clientSecret"], ["auth", "oidc"],
@@ -522,6 +528,12 @@ def Config.load (configPath : Option System.FilePath := none)
         | some range => pure range
         | none => throw <| IO.userError
             s!"trustedProxies: '{r}' is not an IP address or range (like 10.0.0.0/8 or ::1)"
+    checksAllowInternal :=
+      ← ((← s.strings "ISSUES_CHECKS_ALLOW_INTERNAL" ["checks", "allowInternal"]).getD []).toArray.mapM
+        fun e => match Http.AllowEntry.parse? e with
+          | some entry => pure entry
+          | none => throw <| IO.userError
+              s!"checks.allowInternal: '{e}' is not a host name, IP address or range"
     verbose := (← s.bool "ISSUES_VERBOSE" ["verbose"]).getD false }
   -- A private instance nobody can sign in to is not a locked tracker, it is a broken one: every
   -- route answers 401 and no route can ever change that. Refused here rather than discovered from

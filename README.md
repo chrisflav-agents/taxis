@@ -61,7 +61,10 @@ taxis is an extensible issue tracker built in Lean 4, with a REST API backend an
   API: a check lists the credentials it holds in `configSecrets`, and an edit that leaves one out
   keeps it as long as `url` and `authHeader` stay the same — an edit changing either must send the
   credential again (send `""` to remove it). A request carrying the credential follows no
-  redirects.
+  redirects. The check only connects to addresses on the public internet — its host is resolved
+  first, every address checked, on each redirect too — unless the host or address is listed in
+  `checks.allowInternal`; it connects directly, not through `HTTPS_PROXY`. Its detail reports the
+  HTTP status, content type, size, time taken and whether the condition held, not the value found.
 - **Context** — a `context` artifact holds free-form prose *beside* an issue rather than in it:
   what was already tried, where the flake actually lives, what the build environment needs. It is
   folded away in the rail behind its title and unfolds as rendered markdown/LaTeX, so it
@@ -129,6 +132,9 @@ checkInterval = 0                         # background check sweep, in seconds (
 repoDepsTtl = 3600                        # repository dependency cache, in seconds (0 disables)
 trustedProxies = []                       # reverse proxies whose X-Forwarded-For is believed
 
+[checks]
+allowInternal = []                        # internal hosts/ranges checks may fetch, e.g. ["10.0.0.0/8"]
+
 [auth]
 adminEmails = ["you@example.com"]         # granted admin on login (bootstrap)
 devLogin = false                          # enables POST /api/auth/dev-login — never in production
@@ -182,6 +188,7 @@ shell or placed in a `.env` file in the working directory; the full order is env
 | `ISSUES_FRONTEND_DIR` | `frontendDir` | Directory of built frontend assets |
 | `ISSUES_BASE_URL` | `baseUrl` | Public URL (used for the OAuth redirects) |
 | `ISSUES_TRUSTED_PROXIES` | `trustedProxies` | Reverse proxies (addresses or CIDR ranges) whose `X-Forwarded-For` is believed — comma-separated in the variable, a list in the file. Empty ignores the header |
+| `ISSUES_CHECKS_ALLOW_INTERNAL` | `checks.allowInternal` | Hosts, addresses or CIDR ranges a check may fetch from although they are internal (loopback, private, link-local, …) — comma-separated in the variable, a list in the file. Empty by default: checks reach public addresses only |
 | `ISSUES_ADMIN_EMAILS` | `auth.adminEmails` | Emails granted admin on login — comma-separated in the variable, a list in the file |
 | `ISSUES_DEV_LOGIN` | `auth.devLogin` | Enables `POST /api/auth/dev-login` for local use |
 | `ISSUES_PRIVATE` | `auth.private` | Private mode: reads require a session too, not just writes |
