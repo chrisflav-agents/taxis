@@ -15,7 +15,8 @@ on the machine through `/proc/<pid>/cmdline`, and two of the things a request ca
 token and a body of arbitrary size, neither of which belongs there (the second also runs into the
 kernel's argument-length limit).
 
-Because the transport is `curl`, the standard proxy environment applies unchanged: `HTTPS_PROXY`,
+Because the transport is `curl`, the standard proxy environment applies unchanged (except to
+requests made through `guardedRequest`, which connect straight to a checked address): `HTTPS_PROXY`,
 `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY` (and their lower-case spellings). A custom CA bundle is
 taken from `CURL_CA_BUNDLE` or, failing that, `SSL_CERT_FILE` and passed explicitly, so it applies
 whichever TLS backend this `curl` was built against — which is what a TLS-intercepting proxy in
@@ -204,7 +205,7 @@ def request (method : String) (url : String)
     (limits : Limits := {}) (readHeaders : Array String := #[]) : IO (Except String Response) := do
   let config := curlConfig method url headers body (← caBundleFromEnv) limits readHeaders
   let child ← try
-      IO.Process.spawn { cmd := "curl", args := #["-K", "-"],
+      IO.Process.spawn { cmd := "curl", args := #["-q", "-K", "-"],
                          stdin := .piped, stdout := .piped, stderr := .piped }
     catch e => return .error s!"could not run curl: {e}"
   let (stdin, child) ← child.takeStdin

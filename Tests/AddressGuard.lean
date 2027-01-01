@@ -36,7 +36,14 @@ private def refusedAddrs : List String :=
    "::", "::1", "fe80::1", "febf::1", "fc00::1", "fd12:3456::1", "ff02::1", "2001:db8::1",
    "::ffff:127.0.0.1", "::ffff:7f00:2", "::ffff:10.0.0.1", "::ffff:172.16.0.1",
    "::ffff:192.168.1.1", "::ffff:169.254.169.254", "::ffff:100.64.0.1", "::ffff:0.0.0.0",
-   "::ffff:255.255.255.255", "::127.0.0.1", "64:ff9b::a00:1"]
+   "::ffff:255.255.255.255", "::127.0.0.1", "64:ff9b::a00:1",
+   -- one per remaining range
+   "2002:7f00:1::1", "2001::1", "2001:1::1", "fec0::1", "feff::1", "100::1", "64:ff9b:1::1",
+   "::ffff:0:8.8.8.8", "::ffff:0:7f00:1", "192.0.0.1", "192.88.99.1", "198.51.100.7",
+   "203.0.113.9"]
+
+/-- Odd spellings of 127.0.0.1 that `curl` reads as an address, and the ones that are not. -/
+private def oddLoopbacks : List String := ["2130706433", "0x7f.1", "127.1", "0x7f000001", "0177.0.0.1"]
 
 /-- Addresses on the public internet. -/
 private def globalAddrs : List String :=
@@ -124,7 +131,27 @@ def addressGuardChecks : IO (List (String × Bool)) := do
   let clean (r : CheckStatus × String) := !mentions r.2 secret && !mentions r.2 "7f3a\""
   let described (r : CheckStatus × String) :=
     r.2.startsWith "HTTP 200 · application/json · " && mentions r.2 " bytes · " && mentions r.2 " ms"
+  let hostOf (u : String) := (Http.urlHost? u).map (·.2)
+  let curl := Http.curlConfig "GET" "https://x.test" (limits :=
+    { connectTo := (Http.parseIp? "93.184.216.34"), noProxy := true })
   pure [
+    ("check addresses: the range list parses whole", Http.nonGlobalRanges.size == 28),
+    ("check addresses: curl is pinned and bypasses proxies",
+      mentions curl "connect-to = \"::93.184.216.34:\"" && mentions curl "noproxy = \"*\""
+        && !mentions (Http.curlConfig "GET" "https://x.test") "connect-to"
+        && !mentions (Http.curlConfig "GET" "https://x.test") "noproxy"),
+    ("check addresses: odd IPv4 notations are not hosts that pass as public",
+      oddLoopbacks.all fun h => match Http.parseIp? h with
+        | some a => !Http.isGlobalAddr a
+        | none => true),
+    ("check addresses: a backslash, escape or space in the authority is refused",
+      (Http.urlHost? "http://a\\@b/").isNone && (Http.urlHost? "http://a%40b/").isNone
+        && (Http.urlHost? "http://a b/").isNone && (Http.urlHost? "http://[fe80::1%25eth0]/").isNone
+        && hostOf "http://user@example.com:8080/p" == some "example.com"),
+    ("check credentials: connection-level header names are refused",
+      ["Host", "host", "Transfer-Encoding", "Content-Length", "Proxy-Authorization", "Connection"].all
+        (!Plugins.authHeaderAllowed ·) && Plugins.authHeaderAllowed "X-Api-Key"
+        && Plugins.authHeaderAllowed "Authorization"),
     ("check addresses: every refused range is refused",
       refusedAddrs.all fun a => (Http.parseIp? a).any (!Http.isGlobalAddr ·)),
     ("check addresses: public addresses are not",

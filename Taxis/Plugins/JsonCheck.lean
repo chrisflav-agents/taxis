@@ -21,12 +21,22 @@ Config fields:
 * `authValue` — an optional authentication credential sent as a request header, so the check can
   reach a protected endpoint (e.g. `Bearer <token>`). A secret field: never returned by the API.
   A request carrying it does not follow redirects.
-* `authHeader` — the header name to send `authValue` under (defaults to `Authorization`).
+* `authHeader` — the header name to send `authValue` under (defaults to `Authorization`). Headers
+  that describe the connection or the request's framing (`Host`, `Connection`, `Content-Length`,
+  `Transfer-Encoding`, `Proxy-*`, …) are refused.
 -/
 
 open Lean
 
 namespace Taxis.Plugins
+
+/-- Whether `name` may be sent as the authentication header: not one that names the host or
+    describes the connection or the framing of the request. -/
+def authHeaderAllowed (name : String) : Bool :=
+  let n := name.toLower
+  !(["host", "connection", "content-length", "transfer-encoding", "te", "trailer", "upgrade",
+      "expect", "keep-alive", "forwarded", "x-forwarded-host", "x-forwarded-for"].contains n
+    || n.startsWith "proxy-" || n.startsWith ":")
 
 /-- Follow one path segment: an object key, or an array index when the current node is an array. -/
 private def navigate (j : Json) (seg : String) : Option Json :=
@@ -132,6 +142,7 @@ def jsonEndpointEvaluate (_db : Db.Conn) (config : Json) (_issue : Issue) (_arti
           | none => "Authorization"
         baseHeaders.push (name, v)
     | none => baseHeaders
+  if !headers.all (authHeaderAllowed ·.1) then return (.error, some "auth header name not allowed")
   -- The credential is a secret field (never returned by the API), so it does not appear in the
   -- detail either — an endpoint that echoes its request headers would otherwise put it there.
   let hide (d : Option String) : Option String :=
